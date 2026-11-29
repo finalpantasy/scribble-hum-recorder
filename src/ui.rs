@@ -4,8 +4,12 @@ use crate::theme::{Palette, Rgb};
 use fontdue::{Font, FontSettings};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-pub const W: f32 = 320.0;
-pub const H: f32 = 172.0;
+pub const W: f32 = 580.0;
+pub const H: f32 = 200.0;
+pub const LW: f32 = 320.0; // width of the left (record) panel
+pub const ROW_H: f32 = 38.0;
+pub const ROWS_VIS: usize = 4;
+pub const ROW_Y0: f32 = 38.0;
 
 pub fn load_font() -> Font {
     Font::from_bytes(include_bytes!("../assets/font.ttf") as &[u8], FontSettings::default()).expect("font")
@@ -16,12 +20,16 @@ pub enum Hit {
     Record,
     Folder,
     Quit,
+    Auto,
+    Row(usize),  // visible row 0..ROWS_VIS
+    Play(usize), // visible row
 }
 
-pub const REC_CENTER: (f32, f32) = (58.0, 62.0);
+pub const REC_CENTER: (f32, f32) = (58.0, 64.0);
 pub const REC_HIT_R: f32 = 40.0;
-pub const FOLDER_BTN: (f32, f32, f32, f32) = (14.0, 132.0, 100.0, 28.0);
-pub const QUIT_BTN: (f32, f32, f32, f32) = (246.0, 132.0, 60.0, 28.0);
+pub const FOLDER_BTN: (f32, f32, f32, f32) = (14.0, 160.0, 100.0, 28.0);
+pub const AUTO_ROW: (f32, f32, f32, f32) = (14.0, 122.0, 292.0, 26.0);
+pub const QUIT_BTN: (f32, f32, f32, f32) = (246.0, 160.0, 60.0, 28.0);
 
 pub fn hit_test(x: f32, y: f32) -> Option<Hit> {
     let (dx, dy) = (x - REC_CENTER.0, y - REC_CENTER.1);
@@ -29,7 +37,22 @@ pub fn hit_test(x: f32, y: f32) -> Option<Hit> {
     let inside = |r: (f32, f32, f32, f32)| x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3;
     if inside(FOLDER_BTN) { return Some(Hit::Folder); }
     if inside(QUIT_BTN) { return Some(Hit::Quit); }
+    if inside(AUTO_ROW) { return Some(Hit::Auto); }
+    if x >= LW + 6.0 && x <= W - 6.0 && y >= ROW_Y0 {
+        let i = ((y - ROW_Y0) / ROW_H) as usize;
+        if i < ROWS_VIS {
+            let (px, py) = (W - 28.0, ROW_Y0 + i as f32 * ROW_H + ROW_H / 2.0 - 1.0);
+            let (dx, dy) = (x - px, y - py);
+            return Some(if dx * dx + dy * dy <= 14.0 * 14.0 { Hit::Play(i) } else { Hit::Row(i) });
+        }
+    }
     None
+}
+
+pub struct Row {
+    pub title: String,
+    pub sub: String,
+    pub good: Option<bool>,
 }
 
 pub struct View<'a> {
@@ -41,6 +64,11 @@ pub struct View<'a> {
     pub hold: f32,
     pub hover: Option<Hit>,
     pub meter_hint: &'a str,
+    pub auto_stop: bool,
+    pub rows: &'a [Row],
+    pub total: usize,
+    pub scroll: usize,
+    pub playing: Option<usize>, // visible row
 }
 
 fn color(c: Rgb, a: u8) -> Color { Color::from_rgba8(c.0, c.1, c.2, a) }
@@ -134,6 +162,7 @@ pub fn draw(pm: &mut Pixmap, scale: f32, font: &Font, pal: &Palette, v: &View) {
     let mut c = Canvas { pm, s: scale, font };
     // body tint over the acrylic backdrop
     c.rrect(0.0, 0.0, W, H, 0.0, color(pal.base, pal.tint));
+    c.rrect(LW, 10.0, 1.0, H - 20.0, 0.5, color(pal.border, 110));
 
     // record button
     let (cx, cy) = REC_CENTER;
@@ -149,12 +178,13 @@ pub fn draw(pm: &mut Pixmap, scale: f32, font: &Font, pal: &Palette, v: &View) {
 
     // status
     let tx = 112.0;
+    let tw = LW - tx - 14.0;
     let title_col = if v.warn { pal.warm } else { pal.text };
-    c.text(v.title, tx, 18.0, 17.0, title_col, 255, W - tx - 14.0);
-    c.text(v.detail, tx, 42.0, 12.0, pal.faint, 255, W - tx - 14.0);
+    c.text(v.title, tx, 20.0, 17.0, title_col, 255, tw);
+    c.text(v.detail, tx, 44.0, 12.0, pal.faint, 255, tw);
 
     // level meter
-    let (mx, my, mw, mh) = (tx, 72.0, W - tx - 14.0, 8.0);
+    let (mx, my, mw, mh) = (tx, 74.0, tw, 8.0);
     c.rrect(mx, my, mw, mh, 4.0, color(pal.raised, 170));
     let pos = level_pos(v.level);
     if pos > 0.0 {
@@ -165,14 +195,65 @@ pub fn draw(pm: &mut Pixmap, scale: f32, font: &Font, pal: &Palette, v: &View) {
         let hx = mx + mw * level_pos(v.hold);
         c.rrect(hx - 1.0, my - 2.0, 2.0, mh + 4.0, 1.0, color(pal.text, 230));
     }
-    c.text(v.meter_hint, tx, 88.0, 11.0, pal.faint, 255, W - tx - 14.0);
+    c.text(v.meter_hint, tx, 90.0, 11.0, pal.faint, 255, tw);
+
+    // auto-stop switch
+    let ar = AUTO_ROW;
+    if v.hover == Some(Hit::Auto) { c.rrect(ar.0, ar.1, ar.2, ar.3, 6.0, color(pal.raised, 120)); }
+    c.text("Stop when I go quiet", ar.0 + 8.0, ar.1 + 5.0, 12.0, pal.text, 255, 200.0);
+    let (sx, sy) = (ar.0 + ar.2 - 44.0, ar.1 + 4.0);
+    c.rrect(sx, sy, 36.0, 18.0, 9.0, color(if v.auto_stop { pal.accent } else { pal.raised }, if v.auto_stop { 255 } else { 200 }));
+    c.circle(if v.auto_stop { sx + 27.0 } else { sx + 9.0 }, sy + 9.0, 6.5, color(pal.on_accent, 255));
 
     // bottom row
     c.button(FOLDER_BTN, "Open folder", pal, v.hover == Some(Hit::Folder));
     c.button(QUIT_BTN, "Quit", pal, v.hover == Some(Hit::Quit));
+    draw_list(&mut c, pal, v);
+}
+
+fn draw_list(c: &mut Canvas, pal: &Palette, v: &View) {
+    let lx = LW + 16.0;
+    c.text("Scribbles", lx, 11.0, 14.0, pal.text, 255, 140.0);
+    let cnt = format!("{}", v.total);
+    let cw = c.text_width(&cnt, 12.0);
+    c.text(&cnt, W - 16.0 - cw, 13.0, 12.0, pal.faint, 255, 60.0);
+    if v.rows.is_empty() {
+        c.text("Nothing yet. Record one,", lx, 70.0, 12.0, pal.faint, 255, W - lx - 12.0);
+        c.text("then drag it out of here.", lx, 88.0, 12.0, pal.faint, 255, W - lx - 12.0);
+        return;
+    }
+    for (i, r) in v.rows.iter().enumerate() {
+        let y = ROW_Y0 + i as f32 * ROW_H;
+        let hover_row = v.hover == Some(Hit::Row(i)) || v.hover == Some(Hit::Play(i));
+        if hover_row { c.rrect(LW + 6.0, y, W - LW - 12.0, ROW_H - 2.0, 7.0, color(pal.raised, 130)); }
+        let dot = match r.good { Some(true) => pal.accent_alt, Some(false) => pal.warm, None => pal.faint };
+        c.circle(LW + 20.0, y + ROW_H / 2.0 - 1.0, 4.0, color(dot, 255));
+        c.text(&r.title, LW + 32.0, y + 4.0, 12.5, pal.text, 255, W - LW - 32.0 - 52.0);
+        c.text(&r.sub, LW + 32.0, y + 20.0, 10.5, pal.faint, 255, W - LW - 32.0 - 52.0);
+        let (px, py) = (W - 28.0, y + ROW_H / 2.0 - 1.0);
+        let hp = v.hover == Some(Hit::Play(i));
+        let playing = v.playing == Some(i);
+        c.circle(px, py, 12.0, color(if playing { pal.accent } else { pal.raised }, if hp || playing { 255 } else { 190 }));
+        if playing {
+            c.rrect(px - 4.0, py - 4.0, 8.0, 8.0, 1.5, color(pal.on_accent, 255));
+        } else {
+            let s = c.s;
+            let mut pb = PathBuilder::new();
+            pb.move_to((px - 3.0) * s, (py - 5.0) * s);
+            pb.line_to((px + 5.0) * s, py * s);
+            pb.line_to((px - 3.0) * s, (py + 5.0) * s);
+            pb.close();
+            if let Some(p) = pb.finish() { c.fill(&p, color(pal.text, 255)); }
+        }
+    }
+    if v.total > ROWS_VIS {
+        let track = ROWS_VIS as f32 * ROW_H;
+        let th = (track * ROWS_VIS as f32 / v.total as f32).max(16.0);
+        let ty = ROW_Y0 + (track - th) * v.scroll as f32 / (v.total - ROWS_VIS) as f32;
+        c.rrect(W - 5.0, ty, 3.0, th, 1.5, color(pal.border, 160));
+    }
 }
 
 pub fn level_pos(l: f32) -> f32 {
     ((20.0 * l.max(1e-5).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
 }
-

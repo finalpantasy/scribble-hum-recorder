@@ -22,7 +22,7 @@ pub fn parse_keep(s: &str, default: Keep) -> Keep {
 
 fn is_scribble(name: &str) -> bool {
     // scribble_YYYYMMDD_HHMMSS.wav
-    name.len() == 29 && name.starts_with("scribble_") && name.ends_with(".wav")
+    name.len() == 28 && name.starts_with("scribble_") && name.ends_with(".wav")
 }
 
 /// Deletes old scribble_*.wav files in `dir` per policy. Never touches other files.

@@ -2,7 +2,9 @@
 //! Scribble: tray + hotkey mic recorder for humming ideas. Records, cleans up the audio,
 //! writes a 48 kHz mono 16-bit WAV and puts the file on the clipboard. No network.
 
+mod ctl;
 mod dsp;
+mod list;
 mod store;
 mod surface;
 mod theme;
@@ -62,6 +64,7 @@ struct Config {
     show_window: bool,
     always_on_top: bool,
     theme: String,
+    auto_stop: bool,
 }
 
 fn default_out_dir() -> PathBuf {
@@ -87,7 +90,9 @@ fn load_config() -> Config {
              show_window = true\r\n\
              always_on_top = true\r\n\
              # auto (follow Windows), dark or light\r\n\
-             theme = \"auto\"\r\n",
+             theme = \"auto\"\r\n\
+             # Stop recording by itself when you go quiet (also a switch in the window)\r\n\
+             auto_stop = false\r\n",
         );
     }
     let mut c = Config {
@@ -99,6 +104,7 @@ fn load_config() -> Config {
         show_window: true,
         always_on_top: true,
         theme: "auto".into(),
+        auto_stop: false,
     };
     if let Ok(txt) = std::fs::read_to_string(&path) {
         for line in txt.lines() {
@@ -117,6 +123,7 @@ fn load_config() -> Config {
                 "show_window" => c.show_window = b(&val),
                 "always_on_top" => c.always_on_top = b(&val),
                 "theme" => c.theme = val.to_ascii_lowercase(),
+                "auto_stop" => c.auto_stop = b(&val),
                 _ => {}
             }
         }
@@ -304,17 +311,34 @@ fn finish(st: &Settings, raw: &[f32]) -> Result<(PathBuf, dsp::Report), String> 
 }
 
 // ---------- app ----------
-#[derive(Debug)]
 enum UserEvent {
     Hotkey,
     Tray(TrayIconEvent),
     Menu(MenuEvent),
+    Cmd(serde_json::Value, std::sync::mpsc::Sender<serde_json::Value>),
 }
 
 enum Status {
     Idle,
     Cleaning,
     Done { title: String, detail: String, warn: bool },
+}
+
+/// Stop-when-quiet settings for one take.
+struct Auto {
+    silence: f32,
+    wait: f32,
+    max: f32,
+    paste: bool,
+    peaks: Vec<f32>,
+    run: u32,
+    last_voice: Option<Instant>,
+}
+
+impl Auto {
+    fn new(silence: f32, wait: f32, max: f32, paste: bool) -> Self {
+        Auto { silence, wait, max, paste, peaks: Vec::new(), run: 0, last_voice: None }
+    }
 }
 
 struct App {
@@ -335,14 +359,67 @@ struct App {
     ids: Option<[MenuId; 4]>,
     win_icons: (WinIcon, WinIcon),
     tray_icons: (tray_icon::Icon, tray_icon::Icon),
+    hotkey_ok: bool,
+    auto_ui: bool,
+    auto: Option<Auto>,
+    pending: Option<std::sync::mpsc::Sender<serde_json::Value>>,
+    entries: Vec<list::Entry>,
+    scroll: usize,
+    playing: Option<(String, Instant)>,
+    mouse: (f32, f32),
+    left_down: bool,
+    press: Option<(ui::Hit, (f32, f32))>,
 }
 
 fn rgba_win(bytes: &[u8], n: u32) -> WinIcon { WinIcon::from_rgba(bytes.to_vec(), n, n).expect("icon") }
 fn rgba_tray(bytes: &[u8], n: u32) -> tray_icon::Icon { tray_icon::Icon::from_rgba(bytes.to_vec(), n, n).expect("tray icon") }
 
+fn send_ctrl_v() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: 0 } },
+    };
+    let seq = [key(VK_CONTROL, false), key(VIRTUAL_KEY(0x56), false), key(VIRTUAL_KEY(0x56), true), key(VK_CONTROL, true)];
+    unsafe { SendInput(&seq, std::mem::size_of::<INPUT>() as i32); }
+}
+
+fn play_file(path: Option<&Path>) {
+    use windows::Win32::Media::Audio::*;
+    unsafe {
+        match path {
+            Some(p) => {
+                let w: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+                let _ = PlaySoundW(PCWSTR(w.as_ptr()), None, SND_FILENAME | SND_ASYNC);
+            }
+            None => { let _ = PlaySoundW(PCWSTR::null(), None, SND_PURGE); }
+        }
+    }
+}
+
+fn drag_file(path: &Path) -> Result<bool, String> {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{OleInitialize, DROPEFFECT_COPY, DROPEFFECT_NONE};
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop};
+    let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+    unsafe {
+        let _ = OleInitialize(None);
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).map_err(|e| e.to_string())?;
+        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).map_err(|e| e.to_string())?;
+        let effect = SHDoDragDrop(None, &data, None, DROPEFFECT_COPY).map_err(|e| e.to_string())?;
+        Ok(effect != DROPEFFECT_NONE)
+    }
+}
+
+fn short_verdict(v: &str) -> String {
+    let end = v.find(" (").or_else(|| v.find(':')).unwrap_or(v.len());
+    v[..end].to_string()
+}
+
 impl App {
-    fn new(cfg: Config) -> Self {
+    fn new(cfg: Config, hotkey_ok: bool) -> Self {
         let dark = match cfg.theme.as_str() { "dark" => true, "light" => false, _ => theme::system_dark() };
+        let entries = list::load(&cfg.output_dir);
         App {
             pal: theme::palette(dark),
             font: ui::load_font(),
@@ -360,11 +437,27 @@ impl App {
             ids: None,
             win_icons: (rgba_win(include_bytes!("../assets/icon_idle.rgba"), 64), rgba_win(include_bytes!("../assets/icon_rec.rgba"), 64)),
             tray_icons: (rgba_tray(include_bytes!("../assets/tray_idle.rgba"), 32), rgba_tray(include_bytes!("../assets/tray_rec.rgba"), 32)),
+            hotkey_ok,
+            auto_ui: cfg.auto_stop,
+            auto: None,
+            pending: None,
+            entries,
+            scroll: 0,
+            playing: None,
+            mouse: (0.0, 0.0),
+            left_down: false,
+            press: None,
             cfg,
         }
     }
 
     fn redraw(&self) { if let Some(w) = &self.window { w.request_redraw(); } }
+
+    fn refresh_list(&mut self) {
+        self.entries = list::load(&self.cfg.output_dir);
+        let max = self.entries.len().saturating_sub(ui::ROWS_VIS);
+        if self.scroll > max { self.scroll = max; }
+    }
 
     fn set_recording_icons(&self, recording: bool) {
         if let Some(w) = &self.window { w.set_window_icon(Some(if recording { self.win_icons.1.clone() } else { self.win_icons.0.clone() })); }
@@ -375,16 +468,22 @@ impl App {
     }
 
     fn toggle(&mut self) {
-        if self.rec.is_some() { self.stop(); } else { self.start(); }
+        if self.rec.is_some() {
+            let _ = self.stop();
+        } else {
+            let a = if self.auto_ui { Some(Auto::new(2.0, 8.0, MAX_SECS as f32, false)) } else { None };
+            self.start(a);
+        }
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, auto: Option<Auto>) {
         log("start");
         beep(880, 80); // before the stream opens so the mic doesn't hear it
         LEVEL.store(0, Ordering::Relaxed);
         match start_rec() {
             Ok(rec) => {
                 self.rec = Some(rec);
+                self.auto = auto;
                 self.level = 0.0;
                 self.hold = 0.0;
                 self.set_recording_icons(true);
@@ -398,8 +497,11 @@ impl App {
         self.redraw();
     }
 
-    fn stop(&mut self) {
-        let Some(rec) = self.rec.take() else { return };
+    /// Ends the take, cleans and saves it. The JSON result also goes to a waiting remote caller.
+    fn stop(&mut self) -> serde_json::Value {
+        use serde_json::json;
+        let Some(rec) = self.rec.take() else { return json!({"ok": false, "error": "not recording"}) };
+        let auto = self.auto.take();
         drop(rec.stream);
         self.level = 0.0;
         self.hold = 0.0;
@@ -409,7 +511,7 @@ impl App {
         self.draw();
         let samples = rec.buf.lock().unwrap().clone();
         let raw = resample(&samples, rec.rate);
-        match finish(&settings(&self.cfg), &raw) {
+        let result = match finish(&settings(&self.cfg), &raw) {
             Ok((p, report)) => {
                 log(&format!("saved {} | {}", p.display(), report.text()));
                 self.status = Status::Done {
@@ -418,14 +520,39 @@ impl App {
                     warn: !report.is_ok(),
                 };
                 if report.is_ok() { beep(660, 80); } else { for _ in 0..3 { beep(220, 90); } }
+                let mut pasted = false;
+                if auto.as_ref().map(|a| a.paste).unwrap_or(false) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    send_ctrl_v();
+                    pasted = true;
+                }
+                let heard = auto.as_ref().map(|a| a.last_voice.is_some()).unwrap_or(true);
+                json!({
+                    "ok": true,
+                    "path": p.to_string_lossy(),
+                    "name": p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                    "seconds": (report.secs * 10.0).round() / 10.0,
+                    "verdict": report.title(),
+                    "detail": report.text(),
+                    "snr_db": report.snr_db.round(),
+                    "voice_db": report.voice_db.round(),
+                    "clipboard": true,
+                    "pasted": pasted,
+                    "heard_voice": heard,
+                })
             }
             Err(e) => {
                 log(&format!("save failed: {e}"));
-                self.status = Status::Done { title: "Save failed".into(), detail: e, warn: true };
+                self.status = Status::Done { title: "Save failed".into(), detail: e.clone(), warn: true };
                 beep(200, 300);
+                json!({"ok": false, "error": e})
             }
-        }
+        };
+        self.refresh_list();
+        self.scroll = 0;
+        if let Some(tx) = self.pending.take() { let _ = tx.send(result.clone()); }
         self.redraw();
+        result
     }
 
     fn open_folder(&self) {
@@ -443,26 +570,61 @@ impl App {
 
     fn tick(&mut self) {
         let Some(rec) = &self.rec else { return };
-        if rec.started.elapsed().as_secs() >= MAX_SECS { self.stop(); return; }
+        let elapsed = rec.started.elapsed();
+        if elapsed.as_secs() >= MAX_SECS { let _ = self.stop(); return; }
         let peak = f32::from_bits(LEVEL.swap(0, Ordering::Relaxed));
         self.level = if peak > self.level { peak } else { self.level * 0.8 + peak * 0.2 };
         if peak >= self.hold { self.hold = peak; self.hold_age = 0; } else { self.hold_age += 1; if self.hold_age > 30 { self.hold *= 0.9; } }
+        let mut stop_now = false;
+        if let Some(a) = &mut self.auto {
+            a.peaks.push(peak);
+            // room-noise floor: 20th percentile of everything heard so far; voice must clear 3x that
+            let mut v = a.peaks.clone();
+            let k = v.len() / 5;
+            v.select_nth_unstable_by(k, |x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            let thr = (v[k] * 3.0).clamp(0.02, 0.06);
+            if peak > thr { a.run += 1; if a.run >= 3 { a.last_voice = Some(Instant::now()); } } else { a.run = 0; }
+            stop_now = match a.last_voice {
+                Some(lv) => lv.elapsed().as_secs_f32() >= a.silence,
+                None => elapsed.as_secs_f32() >= a.wait,
+            } || elapsed.as_secs_f32() >= a.max;
+        }
+        if stop_now { let _ = self.stop(); return; }
         self.redraw();
     }
 
+    fn rows(&self) -> Vec<ui::Row> {
+        let t = unsafe { GetLocalTime() };
+        let today = (t.wYear, t.wMonth as u8, t.wDay as u8);
+        self.entries
+            .iter()
+            .skip(self.scroll)
+            .take(ui::ROWS_VIS)
+            .map(|e| ui::Row {
+                title: list::when(e.stamp, today),
+                sub: if e.verdict.is_empty() { list::dur(e.secs) } else { format!("{}  ·  {}", list::dur(e.secs), short_verdict(&e.verdict)) },
+                good: e.good,
+            })
+            .collect()
+    }
+
     fn draw(&mut self) {
-        let (Some(window), Some(surface)) = (self.window.clone(), self.surface.as_mut()) else { return };
+        let (Some(window), Some(_)) = (self.window.clone(), self.surface.as_ref()) else { return };
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 { return; }
         if self.pm.as_ref().map(|p| (p.width(), p.height())) != Some((size.width, size.height)) {
             self.pm = tiny_skia::Pixmap::new(size.width, size.height);
         }
+        let rows = self.rows();
+        let playing_row = self.playing.as_ref().and_then(|(n, _)| {
+            self.entries.iter().skip(self.scroll).take(ui::ROWS_VIS).position(|e| &e.name == n)
+        });
         let Some(pm) = self.pm.as_mut() else { return };
         let recording = self.rec.is_some();
         let secs = self.rec.as_ref().map(|r| r.started.elapsed().as_secs()).unwrap_or(0);
         let rec_title = format!("Recording  {}:{:02}", secs / 60, secs % 60);
-        let stop_hint = format!("{} or click to stop", self.cfg.hotkey);
-        let idle_hint = format!("Press {} anywhere", self.cfg.hotkey);
+        let stop_hint = if self.auto.is_some() { "Stops when you go quiet".to_string() } else { format!("{} or click to stop", self.cfg.hotkey) };
+        let idle_hint = if self.hotkey_ok { format!("Press {} anywhere", self.cfg.hotkey) } else { "Hotkey busy: use the button".to_string() };
         let (title, detail, warn): (&str, &str, bool) = if recording {
             (&rec_title, &stop_hint, false)
         } else {
@@ -481,9 +643,107 @@ impl App {
             hold: self.hold,
             hover: self.hover,
             meter_hint: if recording { "Aim for the middle, avoid the red end" } else { "Level meter (live while recording)" },
+            auto_stop: self.auto_ui,
+            rows: &rows,
+            total: self.entries.len(),
+            scroll: self.scroll,
+            playing: playing_row,
         };
         ui::draw(pm, window.scale_factor() as f32, &self.font, &self.pal, &view);
-        if let Err(e) = surface.present(pm) { log(&format!("present failed: {e}")); }
+        if let Some(surface) = self.surface.as_mut() {
+            if let Err(e) = surface.present(pm) { log(&format!("present failed: {e}")); }
+        }
+    }
+
+    fn entry_at(&self, visible: usize) -> Option<&list::Entry> { self.entries.get(self.scroll + visible) }
+
+    fn copy_entry(&mut self, visible: usize) {
+        let Some(e) = self.entry_at(visible).cloned() else { return };
+        self.status = match set_clipboard_file(&e.path) {
+            Ok(()) => Status::Done { title: "Copied".into(), detail: format!("{}  (paste with Ctrl+V)", e.name), warn: false },
+            Err(err) => Status::Done { title: "Copy failed".into(), detail: err, warn: true },
+        };
+    }
+
+    fn toggle_play(&mut self, visible: usize) {
+        let Some(e) = self.entry_at(visible).cloned() else { return };
+        let now_playing = self.playing.as_ref().map(|(n, until)| n == &e.name && Instant::now() < *until).unwrap_or(false);
+        if now_playing {
+            play_file(None);
+            self.playing = None;
+        } else {
+            play_file(Some(&e.path));
+            self.playing = Some((e.name, Instant::now() + Duration::from_secs_f32(e.secs + 0.3)));
+        }
+    }
+
+    fn start_drag(&mut self, visible: usize) {
+        let Some(e) = self.entry_at(visible).cloned() else { return };
+        self.press = None;
+        self.left_down = false;
+        let r = drag_file(&e.path);
+        log(&format!("drag {} -> {:?}", e.name, r));
+        self.hover = None;
+        self.redraw();
+    }
+
+    fn command(&mut self, req: serde_json::Value, tx: std::sync::mpsc::Sender<serde_json::Value>) {
+        use serde_json::json;
+        let cmd = req["cmd"].as_str().unwrap_or("").to_string();
+        let num = |k: &str, d: f64, lo: f64, hi: f64| req[k].as_f64().unwrap_or(d).clamp(lo, hi) as f32;
+        match cmd.as_str() {
+            "status" => {
+                let _ = tx.send(json!({
+                    "ok": true,
+                    "recording": self.rec.is_some(),
+                    "seconds": self.rec.as_ref().map(|r| r.started.elapsed().as_secs_f32()).unwrap_or(0.0),
+                    "level": self.level,
+                    "hotkey": if self.hotkey_ok { self.cfg.hotkey.clone() } else { String::new() },
+                    "output_dir": self.cfg.output_dir.to_string_lossy(),
+                    "scribbles": self.entries.len(),
+                }));
+            }
+            "start" | "record" => {
+                if self.rec.is_some() {
+                    let _ = tx.send(json!({"ok": false, "error": "already recording"}));
+                    return;
+                }
+                let auto = if cmd == "record" || req["auto_stop"].as_bool() == Some(true) {
+                    Some(Auto::new(
+                        num("silence_seconds", 2.5, 0.8, 10.0),
+                        num("wait_seconds", 10.0, 2.0, 60.0),
+                        num("max_seconds", 120.0, 5.0, MAX_SECS as f64),
+                        req["paste"].as_bool() == Some(true),
+                    ))
+                } else {
+                    None
+                };
+                self.start(auto);
+                if self.rec.is_none() {
+                    let detail = match &self.status { Status::Done { detail, .. } => detail.clone(), _ => "could not start".into() };
+                    let _ = tx.send(json!({"ok": false, "error": format!("microphone problem: {detail}")}));
+                } else if cmd == "record" {
+                    self.pending = Some(tx); // answered when the take ends
+                } else {
+                    let _ = tx.send(json!({"ok": true, "recording": true}));
+                }
+            }
+            "stop" => { let r = self.stop(); let _ = tx.send(r); }
+            "list" => {
+                self.refresh_list();
+                let n = req["count"].as_u64().unwrap_or(10).min(100) as usize;
+                let items: Vec<_> = self.entries.iter().take(n).map(|e| json!({
+                    "path": e.path.to_string_lossy(),
+                    "name": e.name,
+                    "seconds": (e.secs * 10.0).round() / 10.0,
+                    "recorded": format!("{:04}-{:02}-{:02} {:02}:{:02}", e.stamp.0, e.stamp.1, e.stamp.2, e.stamp.3, e.stamp.4),
+                    "verdict": e.verdict,
+                })).collect();
+                let _ = tx.send(json!({"ok": true, "scribbles": items, "output_dir": self.cfg.output_dir.to_string_lossy()}));
+                self.redraw();
+            }
+            _ => { let _ = tx.send(json!({"ok": false, "error": format!("unknown command '{cmd}'")})); }
+        }
     }
 }
 
@@ -525,6 +785,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
             UserEvent::Hotkey => self.toggle(),
+            UserEvent::Cmd(req, tx) => self.command(req, tx),
             UserEvent::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) => self.show(),
             UserEvent::Tray(_) => {}
             UserEvent::Menu(e) => {
@@ -543,29 +804,71 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => { if let Some(w) = &self.window { w.set_minimized(true); } }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.redraw(),
+            WindowEvent::Focused(true) => { self.refresh_list(); self.redraw(); }
             WindowEvent::CursorLeft { .. } => { if self.hover.take().is_some() { self.redraw(); } }
             WindowEvent::CursorMoved { position, .. } => {
                 let s = self.window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0);
-                let hit = ui::hit_test((position.x / s) as f32, (position.y / s) as f32);
+                let (x, y) = ((position.x / s) as f32, (position.y / s) as f32);
+                self.mouse = (x, y);
+                let hit = ui::hit_test(x, y);
                 if hit != self.hover { self.hover = hit; self.redraw(); }
+                if self.left_down {
+                    if let Some((ui::Hit::Row(i), (px, py))) = self.press {
+                        if (x - px).abs() + (y - py).abs() > 8.0 { self.start_drag(i); }
+                    }
+                }
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: WMouse::Left, .. } => match self.hover {
-                Some(ui::Hit::Record) => self.toggle(),
-                Some(ui::Hit::Folder) => self.open_folder(),
-                Some(ui::Hit::Quit) => el.exit(),
-                None => {}
-            },
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.mouse.0 > ui::LW {
+                    let dy = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                        winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                    };
+                    let max = self.entries.len().saturating_sub(ui::ROWS_VIS) as i64;
+                    let next = (self.scroll as i64 - dy.round().max(-3.0).min(3.0) as i64).clamp(0, max);
+                    if next as usize != self.scroll { self.scroll = next as usize; self.redraw(); }
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: WMouse::Left, .. } => {
+                self.left_down = true;
+                match self.hover {
+                    Some(ui::Hit::Record) => self.toggle(),
+                    Some(ui::Hit::Folder) => self.open_folder(),
+                    Some(ui::Hit::Quit) => el.exit(),
+                    Some(ui::Hit::Auto) => { self.auto_ui = !self.auto_ui; self.redraw(); }
+                    Some(h @ (ui::Hit::Row(_) | ui::Hit::Play(_))) => self.press = Some((h, self.mouse)),
+                    None => {}
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: WMouse::Left, .. } => {
+                self.left_down = false;
+                if let Some((h, _)) = self.press.take() {
+                    if self.hover == Some(h) {
+                        match h {
+                            ui::Hit::Row(i) => self.copy_entry(i),
+                            ui::Hit::Play(i) => self.toggle_play(i),
+                            _ => {}
+                        }
+                        self.redraw();
+                    }
+                }
+            }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some((_, until)) = &self.playing {
+            if Instant::now() >= *until { self.playing = None; self.redraw(); }
+        }
         if self.rec.is_some() {
             if self.last_tick.elapsed() >= Duration::from_millis(50) {
                 self.last_tick = Instant::now();
                 self.tick();
             }
             el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(50)));
+        } else if let Some((_, until)) = &self.playing {
+            el.set_control_flow(ControlFlow::WaitUntil(*until));
         } else {
             el.set_control_flow(ControlFlow::Wait);
         }
@@ -581,8 +884,22 @@ fn main() {
     std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
     let args: Vec<String> = std::env::args().collect();
     let flag =|name: &str| args.iter().position(|a| a == name);
-    if flag("--test").is_some() || flag("--process").is_some() {
+    // MCP stdio server: scribble.exe --mcp (forwards to the running Scribble, starting it if needed)
+    if flag("--mcp").is_some() {
+        ctl::run_mcp();
+        return;
+    }
+    if flag("--test").is_some() || flag("--process").is_some() || flag("--call").is_some() {
         unsafe { let _ = AttachConsole(ATTACH_PARENT_PROCESS); }
+    }
+    // scribble.exe --call '{"cmd":"status"}': talk to the running Scribble from a shell
+    if let Some(i) = flag("--call") {
+        let req = args.get(i + 1).and_then(|s| serde_json::from_str(s).ok()).unwrap_or(serde_json::json!({"cmd": "status"}));
+        match ctl::call(&req) {
+            Ok(v) => println!("{v}"),
+            Err(e) => println!("error: {e}"),
+        }
+        return;
     }
     // offline check of the cleanup: scribble --process in.wav out.wav
     if let Some(i) = flag("--process") {
@@ -631,28 +948,30 @@ fn main() {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
     let proxy = event_loop.create_proxy();
 
-    let Some(hotkey) = parse_hotkey(&cfg.hotkey) else {
-        log(&format!("bad hotkey '{}'", cfg.hotkey));
-        return;
+    // A busy hotkey is not fatal: the window, tray and remote control still work.
+    let manager = GlobalHotKeyManager::new().ok();
+    let hotkey_ok = match (parse_hotkey(&cfg.hotkey), &manager) {
+        (Some(hk), Some(m)) => m.register(hk).is_ok(),
+        _ => false,
     };
-    let manager = GlobalHotKeyManager::new().expect("hotkey manager");
-    if manager.register(hotkey).is_err() {
-        log("hotkey registration failed (key in use by another program)");
-        let msg: Vec<u16> = format!("Scribble could not claim the hotkey {}: another program is using it.\nChange `hotkey` in scribble.toml (next to scribble.exe) and start Scribble again.\0", cfg.hotkey).encode_utf16().collect();
-        unsafe { MessageBoxW(HWND::default(), PCWSTR(msg.as_ptr()), w!("Scribble"), MB_OK | MB_ICONWARNING); }
-        return;
-    }
+    if !hotkey_ok { log(&format!("hotkey '{}' unavailable (bad value or used by another program)", cfg.hotkey)); }
     let p = proxy.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
         if e.state == HotKeyState::Pressed { let _ = p.send_event(UserEvent::Hotkey); }
     }));
     let p = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |e| { let _ = p.send_event(UserEvent::Tray(e)); }));
-    let p = proxy;
+    let p = proxy.clone();
     MenuEvent::set_event_handler(Some(move |e| { let _ = p.send_event(UserEvent::Menu(e)); }));
+    let p = proxy;
+    ctl::serve(move |req| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if p.send_event(UserEvent::Cmd(req, tx)).is_err() { return serde_json::json!({"ok": false, "error": "Scribble is shutting down"}); }
+        rx.recv_timeout(Duration::from_secs(MAX_SECS + 60)).unwrap_or_else(|_| serde_json::json!({"ok": false, "error": "timed out"}))
+    });
 
-    log(&format!("running, hotkey {}, out {}", cfg.hotkey, cfg.output_dir.display()));
-    let mut app = App::new(cfg);
+    log(&format!("running, hotkey {} ({}), out {}", cfg.hotkey, if hotkey_ok { "ok" } else { "unavailable" }, cfg.output_dir.display()));
+    let mut app = App::new(cfg, hotkey_ok);
     let _ = event_loop.run_app(&mut app);
     drop(manager);
 }
