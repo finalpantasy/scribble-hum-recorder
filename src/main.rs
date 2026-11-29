@@ -4,45 +4,55 @@
 
 mod dsp;
 mod store;
+mod surface;
+mod theme;
+mod ui;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SizedSample;
-use std::cell::RefCell;
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Diagnostics::Debug::Beep;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::*;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton as WMouse, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Icon as WinIcon, Window, WindowId, WindowLevel};
 
 const OUT_RATE: u32 = 48_000;
 const MAX_SECS: u64 = 300;
-const WM_TRAY: u32 = WM_APP + 1;
-const WM_SHOW_ME: u32 = WM_APP + 2;
 const CF_HDROP_FMT: u32 = 15;
-const CLIENT_W: i32 = 340;
-const CLIENT_H: i32 = 230;
 
 static LEVEL: AtomicU32 = AtomicU32::new(0); // peak of the latest audio blocks, f32 bits
 
-struct Rec {
-    stream: cpal::Stream,
-    buf: Arc<Mutex<Vec<f32>>>,
-    rate: u32,
-    started: Instant,
+fn exe_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default()
 }
 
+pub fn log(msg: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(exe_dir().join("scribble.log")) {
+        let t = unsafe { GetLocalTime() };
+        let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, msg);
+    }
+}
+
+// ---------- config ----------
+#[derive(Clone)]
 struct Config {
     hotkey: String,
     output_dir: PathBuf,
@@ -51,35 +61,9 @@ struct Config {
     clean: bool,
     show_window: bool,
     always_on_top: bool,
+    theme: String,
 }
 
-struct App {
-    hwnd: HWND,
-    rec: Option<Rec>,
-    cfg: Config,
-    icon_idle: HICON,
-    icon_rec: HICON,
-    status: String,
-    status_ok: bool,
-    level: f32,
-    hold: f32,
-    hold_age: u32,
-}
-
-thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
-
-fn exe_dir() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default()
-}
-
-fn log(msg: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(exe_dir().join("scribble.log")) {
-        let t = unsafe { GetLocalTime() };
-        let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, msg);
-    }
-}
-
-// ---------- config ----------
 fn default_out_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join("Documents").join("Scribble")
@@ -101,7 +85,9 @@ fn load_config() -> Config {
              # Automatic cleanup (rumble filter, noise removal, trim, volume)\r\n\
              clean = true\r\n\
              show_window = true\r\n\
-             always_on_top = true\r\n",
+             always_on_top = true\r\n\
+             # auto (follow Windows), dark or light\r\n\
+             theme = \"auto\"\r\n",
         );
     }
     let mut c = Config {
@@ -112,6 +98,7 @@ fn load_config() -> Config {
         clean: true,
         show_window: true,
         always_on_top: true,
+        theme: "auto".into(),
     };
     if let Ok(txt) = std::fs::read_to_string(&path) {
         for line in txt.lines() {
@@ -119,11 +106,7 @@ fn load_config() -> Config {
             if line.starts_with('#') { continue; }
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
-            let val = if v.starts_with('\'') {
-                v.trim_matches('\'').to_string()
-            } else {
-                v.trim_matches('"').replace("\\\\", "\\")
-            };
+            let val = if v.starts_with('\'') { v.trim_matches('\'').to_string() } else { v.trim_matches('"').replace("\\\\", "\\") };
             let b = |s: &str| s.eq_ignore_ascii_case("true");
             match k {
                 "hotkey" => c.hotkey = val,
@@ -133,6 +116,7 @@ fn load_config() -> Config {
                 "clean" => c.clean = b(&val),
                 "show_window" => c.show_window = b(&val),
                 "always_on_top" => c.always_on_top = b(&val),
+                "theme" => c.theme = val.to_ascii_lowercase(),
                 _ => {}
             }
         }
@@ -140,31 +124,32 @@ fn load_config() -> Config {
     c
 }
 
-fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
-    let mut mods = MOD_NOREPEAT;
-    let mut key = None;
+fn parse_hotkey(s: &str) -> Option<HotKey> {
+    let mut mods = Modifiers::empty();
+    let mut code = None;
     for part in s.split('+').map(|p| p.trim().to_ascii_lowercase()) {
         match part.as_str() {
-            "ctrl" | "control" => mods |= MOD_CONTROL,
-            "alt" => mods |= MOD_ALT,
-            "shift" => mods |= MOD_SHIFT,
-            "win" | "super" => mods |= MOD_WIN,
-            p if p.len() == 1 => {
-                let ch = p.as_bytes()[0].to_ascii_uppercase();
-                if ch.is_ascii_alphanumeric() { key = Some(ch as u32); }
-            }
-            p if p.starts_with('f') => {
-                if let Ok(n) = p[1..].parse::<u32>() {
-                    if (1..=24).contains(&n) { key = Some(0x70 + n - 1); }
-                }
-            }
+            "ctrl" | "control" => mods |= Modifiers::CONTROL,
+            "alt" => mods |= Modifiers::ALT,
+            "shift" => mods |= Modifiers::SHIFT,
+            "win" | "super" => mods |= Modifiers::SUPER,
+            p if p.len() == 1 && p.as_bytes()[0].is_ascii_alphabetic() => code = format!("Key{}", p.to_ascii_uppercase()).parse::<Code>().ok(),
+            p if p.len() == 1 && p.as_bytes()[0].is_ascii_digit() => code = format!("Digit{p}").parse::<Code>().ok(),
+            p if p.starts_with('f') => code = p.to_ascii_uppercase().parse::<Code>().ok(),
             _ => {}
         }
     }
-    key.map(|k| (mods, k))
+    code.map(|c| HotKey::new(if mods.is_empty() { None } else { Some(mods) }, c))
 }
 
 // ---------- audio ----------
+struct Rec {
+    stream: cpal::Stream,
+    buf: Arc<Mutex<Vec<f32>>>,
+    rate: u32,
+    started: Instant,
+}
+
 fn build<T>(dev: &cpal::Device, cfg: &cpal::StreamConfig, buf: Arc<Mutex<Vec<f32>>>, cap: usize) -> Result<cpal::Stream, String>
 where
     T: SizedSample,
@@ -254,7 +239,8 @@ fn read_wav_mono(path: &str) -> Result<(Vec<f32>, u32), String> {
 }
 
 // ---------- clipboard ----------
-fn set_clipboard_file(hwnd: HWND, path: &Path) -> Result<(), String> {
+/// Puts the file on the clipboard as a file drop (CF_HDROP) with Preferred DropEffect = copy.
+fn set_clipboard_file(path: &Path) -> Result<(), String> {
     let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0, 0]).collect();
     // DROPFILES: pFiles(u32=20), pt(i32,i32), fNC(i32), fWide(i32)
     let mut bytes: Vec<u8> = Vec::new();
@@ -274,13 +260,13 @@ fn set_clipboard_file(hwnd: HWND, path: &Path) -> Result<(), String> {
         let h_eff = mk(&1u32.to_le_bytes())?;
         let mut opened = false;
         for _ in 0..20 {
-            if OpenClipboard(Some(hwnd)).is_ok() { opened = true; break; }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            if OpenClipboard(HWND::default()).is_ok() { opened = true; break; }
+            std::thread::sleep(Duration::from_millis(50));
         }
         if !opened { return Err("OpenClipboard failed".into()); }
         let _ = EmptyClipboard();
-        let r1 = SetClipboardData(CF_HDROP_FMT, Some(h_drop));
-        let r2 = SetClipboardData(effect_fmt, Some(h_eff));
+        let r1 = SetClipboardData(CF_HDROP_FMT, h_drop);
+        let r2 = SetClipboardData(effect_fmt, h_eff);
         let _ = CloseClipboard();
         r1.map_err(|e| e.to_string())?;
         r2.map_err(|e| e.to_string())?;
@@ -288,144 +274,16 @@ fn set_clipboard_file(hwnd: HWND, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-// ---------- icons / tray ----------
-fn load_logo(size: i32) -> HICON {
-    unsafe {
-        let hi = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();
-        LoadImageW(Some(hi), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
-            .map(|h| HICON(h.0))
-            .unwrap_or_default()
-    }
-}
-
-fn make_rec_icon() -> HICON {
-    const N: usize = 32;
-    let mut xor = vec![0u8; N * N * 4];
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d2 = dx * dx + dy * dy;
-            if d2 <= 15.0 * 15.0 {
-                let i = (y * N + x) * 4;
-                let px: [u8; 4] = if d2 <= 6.0 * 6.0 { [255, 255, 255, 255] } else { [70, 52, 235, 255] };
-                xor[i..i + 4].copy_from_slice(&px);
-            }
-        }
-    }
-    let and = vec![0u8; N * N / 8];
-    unsafe {
-        let hi = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();
-        CreateIcon(Some(hi), N as i32, N as i32, 1, 32, and.as_ptr(), xor.as_ptr()).unwrap_or_default()
-    }
-}
-
-fn tray(hwnd: HWND, msg: NOTIFY_ICON_MESSAGE, icon: HICON, tip: &str) {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-        uCallbackMessage: WM_TRAY,
-        hIcon: icon,
-        ..Default::default()
-    };
-    for (i, c) in tip.encode_utf16().take(127).enumerate() { nid.szTip[i] = c; }
-    unsafe { let _ = Shell_NotifyIconW(msg, &nid); }
-}
-
 fn beep(freq: u32, ms: u32) { unsafe { let _ = Beep(freq, ms); } }
-
-fn set_icons(app: &App, recording: bool) {
-    let icon = if recording { app.icon_rec } else { app.icon_idle };
-    unsafe {
-        let _ = SendMessageW(app.hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
-        let _ = SendMessageW(app.hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(icon.0 as isize)));
-    }
-    tray(app.hwnd, NIM_MODIFY, icon, if recording { "Scribble: RECORDING" } else { "Scribble: idle" });
-}
-
-fn redraw(hwnd: HWND) {
-    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
-}
-
-// ---------- control ----------
-fn toggle() {
-    let recording = APP.with(|a| a.borrow().as_ref().map(|a| a.rec.is_some()).unwrap_or(false));
-    if recording { stop(); } else { start(); }
-}
-
-fn set_status(text: String, ok: bool) {
-    APP.with(|a| {
-        if let Some(app) = a.borrow_mut().as_mut() {
-            app.status = text;
-            app.status_ok = ok;
-            redraw(app.hwnd);
-        }
-    });
-}
-
-fn start() {
-    log("start");
-    beep(880, 80); // before the stream opens so the mic doesn't hear it
-    LEVEL.store(0, Ordering::Relaxed);
-    match start_rec() {
-        Ok(rec) => APP.with(|a| {
-            if let Some(app) = a.borrow_mut().as_mut() {
-                app.rec = Some(rec);
-                app.status = "Recording...".into();
-                app.status_ok = true;
-                app.level = 0.0;
-                app.hold = 0.0;
-                set_icons(app, true);
-                unsafe { SetTimer(Some(app.hwnd), 2, 50, None); }
-                redraw(app.hwnd);
-            }
-        }),
-        Err(e) => {
-            log(&format!("start failed: {e}"));
-            beep(200, 300);
-            set_status(format!("Mic error: {e}"), false);
-        }
-    }
-}
 
 struct Settings { dir: PathBuf, keep: store::Keep, keep_raw: store::Keep, clean: bool }
 
-/// Stops, cleans up, writes the WAV, sets the clipboard. Returns the path on success.
-fn stop() -> Option<PathBuf> {
-    let (rec, hwnd, st) = APP.with(|a| {
-        let mut b = a.borrow_mut();
-        let app = b.as_mut()?;
-        let rec = app.rec.take()?;
-        app.level = 0.0;
-        app.hold = 0.0;
-        set_icons(app, false);
-        unsafe { let _ = KillTimer(Some(app.hwnd), 2); }
-        Some((rec, app.hwnd, Settings { dir: app.cfg.output_dir.clone(), keep: app.cfg.keep, keep_raw: app.cfg.keep_raw, clean: app.cfg.clean }))
-    })?;
-    drop(rec.stream);
-    beep(440, 80);
-    set_status("Cleaning up...".into(), true);
-    unsafe { let _ = UpdateWindow(hwnd); }
-    let samples = rec.buf.lock().unwrap().clone();
-    let raw = resample(&samples, rec.rate);
-    match finish(hwnd, &st, &raw) {
-        Ok((p, report)) => {
-            log(&format!("saved {} | {}", p.display(), report.text()));
-            set_status(report.text(), report.is_ok());
-            if report.is_ok() { beep(660, 80); } else { for _ in 0..3 { beep(220, 90); } }
-            Some(p)
-        }
-        Err(e) => {
-            log(&format!("save failed: {e}"));
-            set_status(format!("Save failed: {e}"), false);
-            beep(200, 300);
-            None
-        }
-    }
+fn settings(c: &Config) -> Settings {
+    Settings { dir: c.output_dir.clone(), keep: c.keep, keep_raw: c.keep_raw, clean: c.clean }
 }
 
-fn finish(hwnd: HWND, st: &Settings, raw: &[f32]) -> Result<(PathBuf, dsp::Report), String> {
+/// Cleans up, writes the WAV(s), prunes old files, sets the clipboard.
+fn finish(st: &Settings, raw: &[f32]) -> Result<(PathBuf, dsp::Report), String> {
     let name = stamp_name();
     let (clean, report) = if st.clean {
         dsp::clean(raw, OUT_RATE)
@@ -441,168 +299,276 @@ fn finish(hwnd: HWND, st: &Settings, raw: &[f32]) -> Result<(PathBuf, dsp::Repor
     }
     store::prune(&st.dir, st.keep);
     store::update_index(&st.dir, &format!("{} | {:.1}s | {}", name, report.secs, report.text()));
-    set_clipboard_file(hwnd, &path)?;
+    set_clipboard_file(&path)?;
     Ok((path, report))
 }
 
-// ---------- window ----------
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF { COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16) }
-
-unsafe fn font(h: i32, bold: bool) -> HFONT {
-    CreateFontW(h, 0, 0, 0, if bold { 700 } else { 400 }, 0, 0, 0, FONT_CHARSET(0), FONT_OUTPUT_PRECISION(0), FONT_CLIP_PRECISION(0), CLEARTYPE_QUALITY, 0, w!("Segoe UI"))
+// ---------- app ----------
+#[derive(Debug)]
+enum UserEvent {
+    Hotkey,
+    Tray(TrayIconEvent),
+    Menu(MenuEvent),
 }
 
-unsafe fn text(dc: HDC, f: HFONT, color: COLORREF, s: &str, mut rc: RECT, flags: DRAW_TEXT_FORMAT) {
-    let old = SelectObject(dc, HGDIOBJ(f.0));
-    SetTextColor(dc, color);
-    let mut w: Vec<u16> = s.encode_utf16().collect();
-    DrawTextW(dc, &mut w, &mut rc, flags);
-    SelectObject(dc, old);
+enum Status {
+    Idle,
+    Cleaning,
+    Done { title: String, detail: String, warn: bool },
 }
 
-unsafe fn fill(dc: HDC, rc: RECT, color: COLORREF) {
-    let b = CreateSolidBrush(color);
-    FillRect(dc, &rc, b);
-    let _ = DeleteObject(HGDIOBJ(b.0));
+struct App {
+    cfg: Config,
+    pal: theme::Palette,
+    font: fontdue::Font,
+    window: Option<Arc<Window>>,
+    surface: Option<surface::Surface>,
+    pm: Option<tiny_skia::Pixmap>,
+    rec: Option<Rec>,
+    status: Status,
+    level: f32,
+    hold: f32,
+    hold_age: u32,
+    last_tick: Instant,
+    hover: Option<ui::Hit>,
+    tray: Option<TrayIcon>,
+    ids: Option<[MenuId; 4]>,
+    win_icons: (WinIcon, WinIcon),
+    tray_icons: (tray_icon::Icon, tray_icon::Icon),
 }
 
-unsafe fn disc(dc: HDC, cx: i32, cy: i32, r: i32, color: COLORREF) {
-    let b = CreateSolidBrush(color);
-    let ob = SelectObject(dc, HGDIOBJ(b.0));
-    let op = SelectObject(dc, GetStockObject(NULL_PEN));
-    let _ = Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    let _ = DeleteObject(HGDIOBJ(b.0));
-}
+fn rgba_win(bytes: &[u8], n: u32) -> WinIcon { WinIcon::from_rgba(bytes.to_vec(), n, n).expect("icon") }
+fn rgba_tray(bytes: &[u8], n: u32) -> tray_icon::Icon { tray_icon::Icon::from_rgba(bytes.to_vec(), n, n).expect("tray icon") }
 
-fn level_to_pos(l: f32) -> f32 {
-    ((20.0 * l.max(1e-5).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
-}
+impl App {
+    fn new(cfg: Config) -> Self {
+        let dark = match cfg.theme.as_str() { "dark" => true, "light" => false, _ => theme::system_dark() };
+        App {
+            pal: theme::palette(dark),
+            font: ui::load_font(),
+            window: None,
+            surface: None,
+            pm: None,
+            rec: None,
+            status: Status::Idle,
+            level: 0.0,
+            hold: 0.0,
+            hold_age: 0,
+            last_tick: Instant::now(),
+            hover: None,
+            tray: None,
+            ids: None,
+            win_icons: (rgba_win(include_bytes!("../assets/icon_idle.rgba"), 64), rgba_win(include_bytes!("../assets/icon_rec.rgba"), 64)),
+            tray_icons: (rgba_tray(include_bytes!("../assets/tray_idle.rgba"), 32), rgba_tray(include_bytes!("../assets/tray_rec.rgba"), 32)),
+            cfg,
+        }
+    }
 
-fn paint(hwnd: HWND) {
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mdc = CreateCompatibleDC(Some(hdc));
-        let bmp = CreateCompatibleBitmap(hdc, CLIENT_W, CLIENT_H);
-        let obmp = SelectObject(mdc, HGDIOBJ(bmp.0));
-        SetBkMode(mdc, TRANSPARENT);
+    fn redraw(&self) { if let Some(w) = &self.window { w.request_redraw(); } }
 
-        fill(mdc, RECT { left: 0, top: 0, right: CLIENT_W, bottom: CLIENT_H }, rgb(26, 18, 56));
-        APP.with(|a| {
-            let b = a.borrow();
-            let Some(app) = b.as_ref() else { return };
-            let recording = app.rec.is_some();
-            let amber = rgb(255, 196, 84);
-            text(mdc, font(22, true), amber, "Scribble", RECT { left: 16, top: 8, right: 200, bottom: 36 }, DT_LEFT | DT_SINGLELINE);
-            // record button
-            let (cx, cy) = (80, 105);
-            disc(mdc, cx, cy, 52, rgb(60, 44, 110));
-            disc(mdc, cx, cy, 46, rgb(235, 52, 70));
-            if recording {
-                fill(mdc, RECT { left: cx - 14, top: cy - 14, right: cx + 14, bottom: cy + 14 }, rgb(255, 255, 255));
-            } else {
-                disc(mdc, cx, cy, 13, rgb(255, 255, 255));
+    fn set_recording_icons(&self, recording: bool) {
+        if let Some(w) = &self.window { w.set_window_icon(Some(if recording { self.win_icons.1.clone() } else { self.win_icons.0.clone() })); }
+        if let Some(t) = &self.tray {
+            let _ = t.set_icon(Some(if recording { self.tray_icons.1.clone() } else { self.tray_icons.0.clone() }));
+            let _ = t.set_tooltip(Some(if recording { "Scribble: RECORDING" } else { "Scribble: idle" }));
+        }
+    }
+
+    fn toggle(&mut self) {
+        if self.rec.is_some() { self.stop(); } else { self.start(); }
+    }
+
+    fn start(&mut self) {
+        log("start");
+        beep(880, 80); // before the stream opens so the mic doesn't hear it
+        LEVEL.store(0, Ordering::Relaxed);
+        match start_rec() {
+            Ok(rec) => {
+                self.rec = Some(rec);
+                self.level = 0.0;
+                self.hold = 0.0;
+                self.set_recording_icons(true);
             }
-            // timer + meter
-            let secs = app.rec.as_ref().map(|r| r.started.elapsed().as_secs()).unwrap_or(0);
-            let t = if recording { format!("{}:{:02}", secs / 60, secs % 60) } else { "Level".to_string() };
-            text(mdc, font(16, false), rgb(190, 180, 225), &t, RECT { left: 156, top: 70, right: 330, bottom: 92 }, DT_LEFT | DT_SINGLELINE);
-            let (mx, my, mw, mh) = (156, 98, 168, 18);
-            fill(mdc, RECT { left: mx, top: my, right: mx + mw, bottom: my + mh }, rgb(44, 34, 88));
-            let pos = level_to_pos(app.level);
-            let fw = (mw as f32 * pos) as i32;
-            let col = if pos > 0.92 { rgb(235, 52, 70) } else if pos > 0.75 { rgb(255, 196, 84) } else { rgb(80, 210, 140) };
-            if fw > 0 { fill(mdc, RECT { left: mx, top: my, right: mx + fw, bottom: my + mh }, col); }
-            let hx = mx + (mw as f32 * level_to_pos(app.hold)) as i32;
-            if app.hold > 0.0 { fill(mdc, RECT { left: hx - 1, top: my, right: hx + 1, bottom: my + mh }, rgb(255, 255, 255)); }
-            text(mdc, font(13, false), rgb(130, 120, 170), if recording { "aim for the right half, not red" } else { "meter is live while recording" }, RECT { left: 156, top: 122, right: 336, bottom: 142 }, DT_LEFT | DT_SINGLELINE);
-            // status
-            let sc = if app.status_ok { rgb(210, 205, 240) } else { rgb(255, 140, 120) };
-            let st = if app.status.is_empty() { format!("Ready. Press {} to start", app.cfg.hotkey) } else { app.status.clone() };
-            text(mdc, font(16, false), sc, &st, RECT { left: 16, top: 170, right: CLIENT_W - 16, bottom: 196 }, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            text(mdc, font(13, false), rgb(130, 120, 170), "Hotkey works anywhere. Closing this window keeps Scribble in the tray.", RECT { left: 16, top: 200, right: 270, bottom: CLIENT_H - 4 }, DT_LEFT | DT_WORDBREAK);
-            text(mdc, font(14, true), rgb(190, 180, 225), "Quit", RECT { left: 286, top: 204, right: 330, bottom: 224 }, DT_RIGHT | DT_SINGLELINE);
-        });
-        let _ = BitBlt(hdc, 0, 0, CLIENT_W, CLIENT_H, Some(mdc), 0, 0, SRCCOPY);
-        SelectObject(mdc, obmp);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mdc);
-        let _ = EndPaint(hwnd, &ps);
+            Err(e) => {
+                log(&format!("start failed: {e}"));
+                beep(200, 300);
+                self.status = Status::Done { title: "Mic problem".into(), detail: e, warn: true };
+            }
+        }
+        self.redraw();
+    }
+
+    fn stop(&mut self) {
+        let Some(rec) = self.rec.take() else { return };
+        drop(rec.stream);
+        self.level = 0.0;
+        self.hold = 0.0;
+        beep(440, 80);
+        self.set_recording_icons(false);
+        self.status = Status::Cleaning;
+        self.draw();
+        let samples = rec.buf.lock().unwrap().clone();
+        let raw = resample(&samples, rec.rate);
+        match finish(&settings(&self.cfg), &raw) {
+            Ok((p, report)) => {
+                log(&format!("saved {} | {}", p.display(), report.text()));
+                self.status = Status::Done {
+                    title: report.title().into(),
+                    detail: if report.is_ok() { "Copied to clipboard".into() } else { report.hint().into() },
+                    warn: !report.is_ok(),
+                };
+                if report.is_ok() { beep(660, 80); } else { for _ in 0..3 { beep(220, 90); } }
+            }
+            Err(e) => {
+                log(&format!("save failed: {e}"));
+                self.status = Status::Done { title: "Save failed".into(), detail: e, warn: true };
+                beep(200, 300);
+            }
+        }
+        self.redraw();
+    }
+
+    fn open_folder(&self) {
+        let _ = std::fs::create_dir_all(&self.cfg.output_dir);
+        let _ = std::process::Command::new("explorer").arg(&self.cfg.output_dir).spawn();
+    }
+
+    fn show(&self) {
+        if let Some(w) = &self.window {
+            w.set_visible(true);
+            w.set_minimized(false);
+            w.focus_window();
+        }
+    }
+
+    fn tick(&mut self) {
+        let Some(rec) = &self.rec else { return };
+        if rec.started.elapsed().as_secs() >= MAX_SECS { self.stop(); return; }
+        let peak = f32::from_bits(LEVEL.swap(0, Ordering::Relaxed));
+        self.level = if peak > self.level { peak } else { self.level * 0.8 + peak * 0.2 };
+        if peak >= self.hold { self.hold = peak; self.hold_age = 0; } else { self.hold_age += 1; if self.hold_age > 30 { self.hold *= 0.9; } }
+        self.redraw();
+    }
+
+    fn draw(&mut self) {
+        let (Some(window), Some(surface)) = (self.window.clone(), self.surface.as_mut()) else { return };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 { return; }
+        if self.pm.as_ref().map(|p| (p.width(), p.height())) != Some((size.width, size.height)) {
+            self.pm = tiny_skia::Pixmap::new(size.width, size.height);
+        }
+        let Some(pm) = self.pm.as_mut() else { return };
+        let recording = self.rec.is_some();
+        let secs = self.rec.as_ref().map(|r| r.started.elapsed().as_secs()).unwrap_or(0);
+        let rec_title = format!("Recording  {}:{:02}", secs / 60, secs % 60);
+        let stop_hint = format!("{} or click to stop", self.cfg.hotkey);
+        let idle_hint = format!("Press {} anywhere", self.cfg.hotkey);
+        let (title, detail, warn): (&str, &str, bool) = if recording {
+            (&rec_title, &stop_hint, false)
+        } else {
+            match &self.status {
+                Status::Idle => ("Ready", &idle_hint, false),
+                Status::Cleaning => ("Cleaning up...", "Removing noise and trimming", false),
+                Status::Done { title, detail, warn } => (title, detail, *warn),
+            }
+        };
+        let view = ui::View {
+            recording,
+            title,
+            detail,
+            warn,
+            level: self.level,
+            hold: self.hold,
+            hover: self.hover,
+            meter_hint: if recording { "Aim for the middle, avoid the red end" } else { "Level meter (live while recording)" },
+        };
+        ui::draw(pm, window.scale_factor() as f32, &self.font, &self.pal, &view);
+        if let Err(e) = surface.present(pm) { log(&format!("present failed: {e}")); }
     }
 }
 
-fn show_window(hwnd: HWND) {
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd);
-    }
-}
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() { return; }
+        let mut attrs = Window::default_attributes()
+            .with_title("Scribble")
+            .with_inner_size(LogicalSize::new(ui::W as f64, ui::H as f64))
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_window_icon(Some(self.win_icons.0.clone()));
+        if self.cfg.always_on_top { attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop); }
+        let window = Arc::new(el.create_window(attrs).expect("window"));
+        surface::style_window(&window, self.pal.dark, self.pal.base, self.pal.text);
+        self.surface = surface::Surface::new(window.clone(), self.pal.base).ok();
+        if self.cfg.show_window { window.set_visible(true); }
+        self.window = Some(window);
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_HOTKEY => { toggle(); LRESULT(0) }
-        WM_PAINT => { paint(hwnd); LRESULT(0) }
-        WM_ERASEBKGND => LRESULT(1),
-        WM_TIMER => {
-            if wp.0 == 1 {
-                let over = APP.with(|a| a.borrow().as_ref().and_then(|a| a.rec.as_ref()).map(|r| r.started.elapsed().as_secs() >= MAX_SECS).unwrap_or(false));
-                if over { stop(); }
-            } else {
-                let peak = f32::from_bits(LEVEL.swap(0, Ordering::Relaxed));
-                APP.with(|a| {
-                    if let Some(app) = a.borrow_mut().as_mut() {
-                        app.level = if peak > app.level { peak } else { app.level * 0.8 + peak * 0.2 };
-                        if peak >= app.hold { app.hold = peak; app.hold_age = 0; } else { app.hold_age += 1; if app.hold_age > 30 { app.hold *= 0.9; } }
-                    }
-                });
-                redraw(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
-            let (dx, dy) = (x - 80, y - 105);
-            if dx * dx + dy * dy <= 52 * 52 { toggle(); }
-            else if x >= 270 && y >= 198 { let _ = DestroyWindow(hwnd); }
-            LRESULT(0)
-        }
-        WM_CLOSE => { let _ = ShowWindow(hwnd, SW_MINIMIZE); LRESULT(0) }
-        WM_SHOW_ME => { show_window(hwnd); LRESULT(0) }
-        WM_TRAY => {
-            match (lp.0 & 0xFFFF) as u32 {
-                WM_LBUTTONUP => show_window(hwnd),
-                WM_RBUTTONUP => {
-                    let m = CreatePopupMenu().unwrap();
-                    let _ = AppendMenuW(m, MF_STRING, 1000, w!("Start / stop recording"));
-                    let _ = AppendMenuW(m, MF_STRING, 1002, w!("Open Scribble"));
-                    let _ = AppendMenuW(m, MF_STRING, 1001, w!("Quit"));
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), hwnd, None);
-                    let _ = DestroyMenu(m);
+        // tray icon and menu
+        let toggle = MenuItem::new("Start / stop recording", true, None);
+        let open = MenuItem::new("Open Scribble", true, None);
+        let folder = MenuItem::new("Open folder", true, None);
+        let quit = MenuItem::new("Quit", true, None);
+        let menu = Menu::new();
+        let _ = menu.append_items(&[&toggle, &open, &folder, &PredefinedMenuItem::separator(), &quit]);
+        self.ids = Some([toggle.id().clone(), open.id().clone(), folder.id().clone(), quit.id().clone()]);
+        self.tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip("Scribble: idle")
+            .with_icon(self.tray_icons.0.clone())
+            .build()
+            .ok();
+        self.redraw();
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
+        match ev {
+            UserEvent::Hotkey => self.toggle(),
+            UserEvent::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) => self.show(),
+            UserEvent::Tray(_) => {}
+            UserEvent::Menu(e) => {
+                if let Some(ids) = &self.ids {
+                    if e.id == ids[0] { self.toggle(); }
+                    else if e.id == ids[1] { self.show(); }
+                    else if e.id == ids[2] { self.open_folder(); }
+                    else if e.id == ids[3] { el.exit(); }
                 }
-                _ => {}
             }
-            LRESULT(0)
         }
-        WM_COMMAND => {
-            match wp.0 & 0xFFFF {
-                1000 => toggle(),
-                1001 => { let _ = DestroyWindow(hwnd); }
-                1002 => show_window(hwnd),
-                _ => {}
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+        match ev {
+            WindowEvent::CloseRequested => { if let Some(w) = &self.window { w.set_minimized(true); } }
+            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.redraw(),
+            WindowEvent::CursorLeft { .. } => { if self.hover.take().is_some() { self.redraw(); } }
+            WindowEvent::CursorMoved { position, .. } => {
+                let s = self.window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0);
+                let hit = ui::hit_test((position.x / s) as f32, (position.y / s) as f32);
+                if hit != self.hover { self.hover = hit; self.redraw(); }
             }
-            LRESULT(0)
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: WMouse::Left, .. } => match self.hover {
+                Some(ui::Hit::Record) => self.toggle(),
+                Some(ui::Hit::Folder) => self.open_folder(),
+                Some(ui::Hit::Quit) => el.exit(),
+                None => {}
+            },
+            _ => {}
         }
-        WM_DESTROY => {
-            tray(hwnd, NIM_DELETE, HICON::default(), "");
-            PostQuitMessage(0);
-            LRESULT(0)
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.rec.is_some() {
+            if self.last_tick.elapsed() >= Duration::from_millis(50) {
+                self.last_tick = Instant::now();
+                self.tick();
+            }
+            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(50)));
+        } else {
+            el.set_control_flow(ControlFlow::Wait);
         }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
@@ -612,8 +578,9 @@ fn print_out(s: &str) {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
     let args: Vec<String> = std::env::args().collect();
-    let flag = |name: &str| args.iter().position(|a| a == name);
+    let flag =|name: &str| args.iter().position(|a| a == name);
     if flag("--test").is_some() || flag("--process").is_some() {
         unsafe { let _ = AttachConsole(ATTACH_PARENT_PROCESS); }
     }
@@ -630,61 +597,62 @@ fn main() {
         }
         return;
     }
-    let test_secs: Option<u64> = flag("--test").map(|i| args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(3));
     let cfg = load_config();
-
-    unsafe {
-        let hi = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();
-        let class = w!("ScribbleWnd");
-        if test_secs.is_none() {
-            if let Ok(existing) = FindWindowW(class, PCWSTR::null()) {
-                if existing.0 as usize != 0 { let _ = PostMessageW(Some(existing), WM_SHOW_ME, WPARAM(0), LPARAM(0)); return; }
+    // headless path: scribble --test 3
+    if let Some(i) = flag("--test") {
+        let secs: u64 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(3);
+        match start_rec() {
+            Ok(rec) => {
+                std::thread::sleep(Duration::from_secs(secs));
+                drop(rec.stream);
+                let raw = resample(&rec.buf.lock().unwrap().clone(), rec.rate);
+                match finish(&settings(&cfg), &raw) {
+                    Ok((p, r)) => print_out(&format!("OK {} | {}", p.display(), r.text())),
+                    Err(e) => print_out(&format!("FAIL {e}")),
+                }
             }
+            Err(e) => print_out(&format!("FAIL {e}")),
         }
-        let icon_idle = load_logo(32);
-        let icon_small = load_logo(16);
-        let icon_rec = make_rec_icon();
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, lpszClassName: class, hIcon: icon_idle, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
-        RegisterClassW(&wc);
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut rc = RECT { left: 0, top: 0, right: CLIENT_W, bottom: CLIENT_H };
-        let _ = AdjustWindowRect(&mut rc, style, false);
-        let ex = if cfg.always_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
-        let hwnd = CreateWindowExW(ex, class, w!("Scribble"), style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, None, None, Some(hi), None).expect("window");
-        let show = cfg.show_window;
-
-        APP.with(|a| *a.borrow_mut() = Some(App { hwnd, rec: None, cfg, icon_idle, icon_rec, status: String::new(), status_ok: true, level: 0.0, hold: 0.0, hold_age: 0 }));
-        let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(icon_small.0 as isize)));
-
-        if let Some(secs) = test_secs {
-            start();
-            std::thread::sleep(std::time::Duration::from_secs(secs));
-            match stop() {
-                Some(p) => print_out(&format!("OK {}", p.display())),
-                None => print_out("FAIL (see scribble.log)"),
-            }
-            return;
-        }
-
-        let (hotkey, out_dir) = APP.with(|a| { let b = a.borrow(); let c = &b.as_ref().unwrap().cfg; (c.hotkey.clone(), c.output_dir.clone()) });
-        let Some((mods, vk)) = parse_hotkey(&hotkey) else { log(&format!("bad hotkey '{hotkey}'")); return };
-        if RegisterHotKey(Some(hwnd), 1, mods, vk).is_err() {
-            log("RegisterHotKey failed (key in use by another program)");
-            let msg: Vec<u16> = format!("Scribble could not claim the hotkey {hotkey}: another program is using it.\nChange `hotkey` in scribble.toml (next to scribble.exe) and start Scribble again.\0").encode_utf16().collect();
-            MessageBoxW(None, PCWSTR(msg.as_ptr()), w!("Scribble"), MB_OK | MB_ICONWARNING);
-            return;
-        }
-        tray(hwnd, NIM_ADD, icon_small, "Scribble: idle");
-        SetTimer(Some(hwnd), 1, 500, None);
-        if show { let _ = ShowWindow(hwnd, SW_SHOWNORMAL); let _ = UpdateWindow(hwnd); }
-        log(&format!("running, hotkey {}, out {}", hotkey, out_dir.display()));
-
-        let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-        let _ = UnregisterHotKey(Some(hwnd), 1);
+        return;
     }
-}
 
+    // one instance only: a second launch just shows the first window
+    unsafe {
+        let _ = CreateMutexW(None, true, w!("ScribbleSingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("Scribble")) {
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetForegroundWindow(h);
+            }
+            return;
+        }
+    }
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
+    let proxy = event_loop.create_proxy();
+
+    let Some(hotkey) = parse_hotkey(&cfg.hotkey) else {
+        log(&format!("bad hotkey '{}'", cfg.hotkey));
+        return;
+    };
+    let manager = GlobalHotKeyManager::new().expect("hotkey manager");
+    if manager.register(hotkey).is_err() {
+        log("hotkey registration failed (key in use by another program)");
+        let msg: Vec<u16> = format!("Scribble could not claim the hotkey {}: another program is using it.\nChange `hotkey` in scribble.toml (next to scribble.exe) and start Scribble again.\0", cfg.hotkey).encode_utf16().collect();
+        unsafe { MessageBoxW(HWND::default(), PCWSTR(msg.as_ptr()), w!("Scribble"), MB_OK | MB_ICONWARNING); }
+        return;
+    }
+    let p = proxy.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+        if e.state == HotKeyState::Pressed { let _ = p.send_event(UserEvent::Hotkey); }
+    }));
+    let p = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |e| { let _ = p.send_event(UserEvent::Tray(e)); }));
+    let p = proxy;
+    MenuEvent::set_event_handler(Some(move |e| { let _ = p.send_event(UserEvent::Menu(e)); }));
+
+    log(&format!("running, hotkey {}, out {}", cfg.hotkey, cfg.output_dir.display()));
+    let mut app = App::new(cfg);
+    let _ = event_loop.run_app(&mut app);
+    drop(manager);
+}

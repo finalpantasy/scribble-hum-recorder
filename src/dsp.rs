@@ -28,6 +28,22 @@ impl Report {
             Verdict::NoVoice => "No clear voice heard: try again".to_string(),
         }
     }
+    pub fn title(&self) -> &'static str {
+        match self.verdict {
+            Verdict::Good => "Good take",
+            Verdict::Noisy => "A bit noisy",
+            Verdict::TooQuiet => "Too quiet",
+            Verdict::NoVoice => "No voice heard",
+        }
+    }
+    pub fn hint(&self) -> &'static str {
+        match self.verdict {
+            Verdict::Good => "Copied to clipboard",
+            Verdict::Noisy => "Saved and copied. Move closer to the mic",
+            Verdict::TooQuiet => "Hum louder or raise the mic boost",
+            Verdict::NoVoice => "Nothing clear above the room noise",
+        }
+    }
     pub fn is_ok(&self) -> bool {
         matches!(self.verdict, Verdict::Good)
     }

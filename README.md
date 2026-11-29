@@ -4,7 +4,8 @@
 
 Press a hotkey, hum an idea, press it again. Scribble saves a cleaned-up WAV and puts the
 file on your clipboard, so `Ctrl+V` pastes it into Explorer, a chat box, or a DAW project folder.
-Tiny native Rust app (about 400 KB), no installer, no network, no telemetry.
+Small native Rust app (under 2 MB), no installer, no network, no telemetry. The window is a
+compact frosted-glass panel (Windows acrylic) that follows your light or dark theme.
 
 <p align="center">
   <img src="docs/window-recording.png" alt="Scribble recording, with live level meter">
@@ -42,6 +43,7 @@ The original recording is kept in `raw\` for a while, so a bad filter never cost
 | `keep_raw` | `7d` | Same, for the untouched originals in `raw\` (`none` skips saving them) |
 | `clean` | `true` | Turn automatic cleanup off |
 | `show_window` / `always_on_top` | `true` | Window behavior |
+| `theme` | `auto` | `auto` follows Windows, or `dark` / `light` |
 
 Files are named `scribble_YYYYMMDD_HHMMSS.wav` (48 kHz, mono, 16-bit). `scribbles.txt` in the
 output folder lists each take with its length and verdict. Recordings stop by themselves at 5 minutes.
@@ -56,6 +58,11 @@ cargo build --release
 Needs Rust and the Windows SDK resource compiler (installed with Visual Studio Build Tools).
 `scribble.exe --test 3` records 3 seconds without the hotkey, and
 `scribble.exe --process in.wav out.wav` runs the cleanup on any WAV file.
+
+## Credits
+
+The glass window, palette and font setup follow the same approach as Snipping Tool UL.
+Open Sans is bundled under the SIL Open Font License (`assets/OpenSans-OFL.txt`).
 
 ## License
 

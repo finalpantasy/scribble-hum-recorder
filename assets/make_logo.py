@@ -50,6 +50,17 @@ if __name__ == "__main__":
     render(512).save(os.path.join(here, "scribble-logo.png"))
     render(256).save(os.path.join(here, "scribble.ico"),
                      sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    # raw RGBA icons for the window/taskbar and tray (idle and recording variants)
+    def rec_variant(size):
+        im = render(size)
+        d = ImageDraw.Draw(im)
+        r = size * 0.27
+        cx, cy = size - r - size * 0.02, size - r - size * 0.02
+        d.ellipse([cx - r - size * 0.04, cy - r - size * 0.04, cx + r + size * 0.04, cy + r + size * 0.04], fill=(255, 255, 255, 255))
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(235, 52, 70, 255))
+        return im
+    for name, size, fn in (("icon_idle", 64, render), ("icon_rec", 64, rec_variant), ("tray_idle", 32, render), ("tray_rec", 32, rec_variant)):
+        open(os.path.join(here, name + ".rgba"), "wb").write(fn(size).convert("RGBA").tobytes())
     path = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in pts[::6])
     ex, ey = pts[-1]
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="512" height="512">
@@ -60,4 +71,5 @@ if __name__ == "__main__":
 </svg>'''
     open(os.path.join(here, "scribble-logo.svg"), "w").write(svg)
     print("ok")
+
 
