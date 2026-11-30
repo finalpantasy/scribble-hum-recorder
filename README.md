@@ -2,9 +2,10 @@
 
 # Scribble: Hum Recorder for Windows
 
-Press a hotkey, hum an idea, press it again. Scribble saves a cleaned-up WAV and puts the
-file on your clipboard, so `Ctrl+V` pastes it into Explorer, a chat box, or a DAW project folder.
-Small native Rust app (about 1.2 MB), no installer, no network port, no telemetry. The window is a
+Press a hotkey, hum an idea, press it again. Scribble saves a cleaned-up WAV, writes down the
+notes you hummed as a MIDI file, and puts the WAV on your clipboard, so `Ctrl+V` pastes it into
+Explorer, a chat box, or a DAW project folder. Small native Rust app (about 1.3 MB), no installer,
+no network port, no telemetry. The window is a
 compact frosted-glass panel (Windows acrylic) that follows your light or dark theme, with a
 drag-and-drop list of your recent takes on the right. The logo is a faceted, low-poly music note:
 a gem-cut head, a beveled stem, and a flag folded like a zigzag sound wave (the hum turning into
@@ -18,18 +19,34 @@ the note).
 
 ## Use it
 
-1. Run `scribble.exe`. A window with a record button opens, plus a tray icon. Both can start recording.
-2. Press **Ctrl+Alt+S** anywhere (high beep = recording). Press it again to stop (low beep).
-3. Scribble cleans the take, saves it, and copies the file. Paste with `Ctrl+V`.
+1. Download the zip from [Releases](../../releases), unzip it anywhere and run `scribble.exe`.
+   A window with a record button opens, plus a tray icon. Both can start recording.
+2. Tap **Ctrl+Alt+S** anywhere to start (high beep), tap it again to stop. Or hold the keys
+   while you hum and let go to stop.
+3. Scribble cleans the take, saves it with a `.mid` of the notes, and copies the WAV. Paste with `Ctrl+V`.
 4. One beep means a good take. Three low beeps mean it was too quiet, too noisy, or no voice was heard.
+   Set `sounds = false` to turn the beeps off.
 
 Turn on **Stop when I go quiet** in the window and a take ends by itself about two seconds after you stop.
+The **Mic** button picks the microphone and has a **Start with Windows** switch.
 
 **The list** (right side) shows recent takes, newest first. Click a row to copy that file, press the
 round button to play it, drag a row into Explorer, a chat box or a DAW to drop the WAV there, and use
 the mouse wheel to scroll.
 
 Closing the window keeps Scribble running in the tray. Right-click the tray icon for Quit.
+
+## Hum to notes
+
+Every take is pitch-tracked and saved as `scribble_....mid` next to the WAV (format 0, with the
+tempo Scribble guessed from your rhythm). The window shows how many notes it found, and
+`scribbles.txt` lists them, for example `A3 B3 C4 D4 E4`. It works best on a clear hum or "da da da"
+with a short gap between notes. Breathy or spoken takes give no notes.
+
+Mains hum from a cheap mic or cable (50 or 60 Hz and its overtones) is detected and filtered out
+first, so it is not mistaken for a low note.
+
+Any WAV works from a shell: `scribble.exe --notes in.wav [out.mid]` prints the notes as JSON.
 
 ## Control it with AI (MCP)
 
@@ -49,7 +66,10 @@ press Ctrl+V in the focused window).
 | `scribble_record` | Record until you go quiet, return the cleaned WAV path and verdict. Options: `silence_seconds`, `wait_seconds`, `max_seconds`, `paste` |
 | `scribble_start` / `scribble_stop` | Manual start and stop |
 | `scribble_status` | Recording state, live level, hotkey, output folder |
-| `scribble_list` | Recent scribbles with paths, lengths, verdicts |
+| `scribble_list` | Recent scribbles with paths, lengths, verdicts, notes |
+| `scribble_notes` | The notes in the latest take or any WAV path, optionally writing a MIDI file (`midi_out`) |
+
+Replies from `scribble_record` and `scribble_stop` include the notes too, as `note:seconds` pairs.
 
 From a shell: `scribble.exe --call "{\"cmd\":\"status\"}"`.
 
@@ -77,10 +97,28 @@ The original recording is kept in `raw\` for a while, so a bad filter never cost
 | `show_window` / `always_on_top` | `true` | Window behavior |
 | `theme` | `auto` | `auto` follows Windows, or `dark` / `light` |
 | `auto_stop` | `false` | Stop recording when you go quiet (also a switch in the window) |
+| `midi` | `true` | Find the notes and save a `.mid` next to each take |
+| `mic` | empty | Microphone by name (pick it with the Mic button). Empty uses the Windows default |
+| `sounds` | `true` | Beeps when a take starts and when something goes wrong |
+
+**Start with Windows** (under the Mic button) adds Scribble to your account's startup list
+(`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). Switching it off removes the entry.
 
 Files are named `scribble_YYYYMMDD_HHMMSS.wav` (48 kHz, mono, 16-bit). `scribbles.txt` in the
 output folder lists each take with its length and verdict. Recordings stop by themselves at 5 minutes.
-Scribble only ever deletes files that match its own naming pattern.
+Scribble only ever deletes files that match its own naming pattern, and each one's `.mid`.
+
+## Check the download
+
+Release zips are built by GitHub Actions from the tagged source, and GitHub signs a record of
+each build. With the [GitHub CLI](https://cli.github.com) installed:
+
+```
+gh attestation verify Scribble-0.4.0-Windows-x64.zip -R finalpantasy/scribble-hum-recorder
+```
+
+Each release lists the zip's SHA-256 with a VirusTotal link. The exe is not code-signed, so
+Windows SmartScreen may warn on first run: choose **More info**, then **Run anyway**.
 
 ## Build
 
@@ -92,6 +130,7 @@ Needs Rust and the Windows SDK resource compiler (installed with Visual Studio B
 `scribble.exe --test 3` records 3 seconds without the hotkey, and
 `scribble.exe --process in.wav out.wav` runs the cleanup on any WAV file, and
 `scribble.exe --preview out.png dark` draws the window to a PNG without opening it.
+`cargo test` runs the pitch tracker tests (a synthetic hummed scale, vibrato, mains hum, silence).
 
 ## Credits
 

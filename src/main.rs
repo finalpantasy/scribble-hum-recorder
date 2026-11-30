@@ -1196,7 +1196,7 @@ fn main() {
         let scale = 1.5;
         let (w, h) = ((ui::W * scale) as u32, (ui::H * scale) as u32);
         let mut pm = tiny_skia::Pixmap::new(w, h).expect("pixmap");
-        let rows: Vec<ui::Row> = [("hum_20261129_182422.wav", "6.2s · Good · 9 notes", true), ("hum_20261129_182352.wav", "4.8s · Good · 6 notes", true), ("hum_20261129_181907.wav", "3.1s · A bit noisy · 4 notes", false)]
+        let rows: Vec<ui::Row> = [("scribble_20261129_182422.wav", "6.2s · Good · 9 notes", true), ("scribble_20261129_182352.wav", "4.8s · Good · 6 notes", true), ("scribble_20261129_181907.wav", "3.1s · A bit noisy · 4 notes", false)]
             .iter().map(|(t, s, g)| ui::Row { title: t.to_string(), sub: s.to_string(), good: Some(*g) }).collect();
         let view = ui::View {
             recording,

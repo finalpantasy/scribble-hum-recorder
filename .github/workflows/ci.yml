@@ -1,0 +1,19 @@
+name: Windows checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Offscreen window render
+        shell: pwsh
+        run: |
+          Start-Process -Wait -FilePath ./target/release/scribble.exe -ArgumentList '--preview','target/ci-window.png','dark'
+          if (-not (Test-Path target/ci-window.png)) { throw "preview did not render" }

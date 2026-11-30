@@ -1,8 +1,8 @@
 ﻿[package]
 name = "scribble"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
-description = "Scribble: hum into your mic with a hotkey, get a cleaned-up WAV on your clipboard (Windows)"
+description = "Scribble: hum into your mic with a hotkey, get a cleaned-up WAV, the notes and a MIDI file (Windows)"
 license = "MIT"
 build = "build.rs"
 
