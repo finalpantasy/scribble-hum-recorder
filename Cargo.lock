@@ -2012,7 +2012,7 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scribble"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cpal",
  "fontdue",

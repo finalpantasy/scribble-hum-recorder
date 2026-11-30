@@ -62,20 +62,30 @@ pub fn serve(handler: impl Fn(Value) -> Value + Send + Sync + 'static) {
 fn launch_scribble() {
     use std::os::windows::process::CommandExt;
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).creation_flags(0x0000_0008 | 0x0000_0200).spawn();
+        use std::process::Stdio;
+        // no inherited stdio: the MCP client must see EOF on our pipes when this server exits
+        let _ = std::process::Command::new(exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0000_0008 | 0x0000_0200)
+            .spawn();
     }
 }
 
 /// Sends one request to the running Scribble (starting it if needed) and waits for the reply.
-pub fn call(req: &Value) -> Result<Value, String> {
+pub fn call(req: &Value) -> Result<Value, String> { call_with(req, true) }
+
+/// Like `call`; with `launch` false it fails fast when Scribble is not running.
+pub fn call_with(req: &Value, launch: bool) -> Result<Value, String> {
     let name = pipe_name();
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(if launch { 12 } else { 2 });
     let mut launched = false;
     let file = loop {
         match OpenOptions::new().read(true).write(true).open(&name) {
             Ok(f) => break f,
             Err(e) => {
-                if !launched && e.kind() == std::io::ErrorKind::NotFound {
+                if launch && !launched && e.kind() == std::io::ErrorKind::NotFound {
                     launch_scribble();
                     launched = true;
                 }

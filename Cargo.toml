@@ -1,6 +1,6 @@
 ﻿[package]
 name = "scribble"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Scribble: hum into your mic with a hotkey, get a cleaned-up WAV on your clipboard (Windows)"
 license = "MIT"
@@ -56,3 +56,6 @@ strip = true
 codegen-units = 1
 panic = "abort"
 
+# Dependencies (windowing, tray, audio I/O) are built for size; Scribble's own DSP stays fast.
+[profile.release.package."*"]
+opt-level = "z"

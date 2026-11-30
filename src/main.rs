@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton as WMouse, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Icon as WinIcon, Window, WindowId, WindowLevel};
 
 const OUT_RATE: u32 = 48_000;
@@ -202,8 +202,8 @@ fn start_rec() -> Result<Rec, String> {
     Ok(Rec { stream, buf, rate, started: Instant::now() })
 }
 
-fn resample(inp: &[f32], from: u32) -> Vec<f32> {
-    if from == OUT_RATE || inp.is_empty() { return inp.to_vec(); }
+fn resample(inp: Vec<f32>, from: u32) -> Vec<f32> {
+    if from == OUT_RATE || inp.is_empty() { return inp; }
     let ratio = from as f64 / OUT_RATE as f64;
     let n = (inp.len() as f64 / ratio) as usize;
     (0..n)
@@ -290,20 +290,30 @@ fn settings(c: &Config) -> Settings {
 }
 
 /// Cleans up, writes the WAV(s), prunes old files, sets the clipboard.
-fn finish(st: &Settings, raw: &[f32]) -> Result<(PathBuf, dsp::Report), String> {
-    let name = stamp_name();
+fn finish(st: &Settings, raw: Vec<f32>) -> Result<(PathBuf, dsp::Report), String> {
+    // a double-tap of the hotkey records nothing useful: don't litter the folder or the clipboard
+    if raw.len() < OUT_RATE as usize / 4 { return Err("Too short (under a quarter second)".into()); }
+    // names have one-second resolution: never overwrite a take from the same second
+    let mut name = stamp_name();
+    for _ in 0..12 {
+        if !st.dir.join(&name).exists() { break; }
+        std::thread::sleep(Duration::from_millis(100));
+        name = stamp_name();
+    }
+    // the untouched original goes first, so the cleanup can then work on the buffer in place
+    if st.clean && !matches!(st.keep_raw, store::Keep::Count(0)) {
+        let raw_dir = st.dir.join("raw");
+        let _ = write_wav(&raw_dir.join(&name), &raw);
+        store::prune(&raw_dir, st.keep_raw);
+    }
     let (clean, report) = if st.clean {
         dsp::clean(raw, OUT_RATE)
     } else {
-        (raw.to_vec(), dsp::Report { verdict: dsp::Verdict::Good, snr_db: 0.0, voice_db: 0.0, gain_db: 0.0, secs: raw.len() as f32 / OUT_RATE as f32 })
+        let secs = raw.len() as f32 / OUT_RATE as f32;
+        (raw, dsp::Report { verdict: dsp::Verdict::Good, snr_db: 0.0, voice_db: 0.0, gain_db: 0.0, secs })
     };
     let path = st.dir.join(&name);
     write_wav(&path, &clean)?;
-    if st.clean && !matches!(st.keep_raw, store::Keep::Count(0)) {
-        let raw_dir = st.dir.join("raw");
-        let _ = write_wav(&raw_dir.join(&name), raw);
-        store::prune(&raw_dir, st.keep_raw);
-    }
     store::prune(&st.dir, st.keep);
     store::update_index(&st.dir, &format!("{} | {:.1}s | {}", name, report.secs, report.text()));
     set_clipboard_file(&path)?;
@@ -316,6 +326,7 @@ enum UserEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     Cmd(serde_json::Value, std::sync::mpsc::Sender<serde_json::Value>),
+    Saved(Result<(PathBuf, dsp::Report), String>, bool, bool),
 }
 
 enum Status {
@@ -330,14 +341,32 @@ struct Auto {
     wait: f32,
     max: f32,
     paste: bool,
-    peaks: Vec<f32>,
+    hist: [u32; 100], // 1 dB bins of block peaks, -100..0 dBFS
+    n: u32,
     run: u32,
     last_voice: Option<Instant>,
 }
 
 impl Auto {
     fn new(silence: f32, wait: f32, max: f32, paste: bool) -> Self {
-        Auto { silence, wait, max, paste, peaks: Vec::new(), run: 0, last_voice: None }
+        Auto { silence, wait, max, paste, hist: [0; 100], n: 0, run: 0, last_voice: None }
+    }
+
+    /// Adds one 50 ms peak; returns true while the speaker is heard.
+    fn feed(&mut self, peak: f32) -> bool {
+        let bin = (20.0 * peak.max(1e-5).log10() + 100.0).clamp(0.0, 99.0) as usize;
+        self.hist[bin] += 1;
+        self.n += 1;
+        // room-noise floor = 20th percentile of all peaks so far; voice must clear 3x (+9.5 dB)
+        let (mut acc, mut floor_bin) = (0, 0);
+        for (i, c) in self.hist.iter().enumerate() {
+            acc += c;
+            if acc * 5 >= self.n { floor_bin = i; break; }
+        }
+        let floor = 10f32.powf((floor_bin as f32 + 1.0 - 100.0) / 20.0);
+        let voiced = peak > (floor * 3.0).clamp(0.02, 0.06);
+        if voiced { self.run += 1; if self.run >= 3 { self.last_voice = Some(Instant::now()); } } else { self.run = 0; }
+        voiced
     }
 }
 
@@ -362,7 +391,12 @@ struct App {
     hotkey_ok: bool,
     auto_ui: bool,
     auto: Option<Auto>,
-    pending: Option<std::sync::mpsc::Sender<serde_json::Value>>,
+    pending: Vec<std::sync::mpsc::Sender<serde_json::Value>>,
+    proxy: EventLoopProxy<UserEvent>,
+    saving: bool,
+    quit_after_save: bool,
+    glyphs: ui::Glyphs,
+    wheel: f32,
     entries: Vec<list::Entry>,
     scroll: usize,
     playing: Option<(String, Instant)>,
@@ -371,8 +405,36 @@ struct App {
     press: Option<(ui::Hit, (f32, f32))>,
 }
 
-fn rgba_win(bytes: &[u8], n: u32) -> WinIcon { WinIcon::from_rgba(bytes.to_vec(), n, n).expect("icon") }
-fn rgba_tray(bytes: &[u8], n: u32) -> tray_icon::Icon { tray_icon::Icon::from_rgba(bytes.to_vec(), n, n).expect("tray icon") }
+/// Recording variant of an icon: a red dot with a white ring in the lower-right corner.
+fn with_badge(rgba: &[u8], n: u32) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    let nf = n as f32;
+    let r = nf * 0.22;
+    let (cx, cy) = (nf - r - nf * 0.03, nf - r - nf * 0.03);
+    let ring = r + nf * 0.04;
+    for y in 0..n {
+        for x in 0..n {
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            let (col, edge) = if d <= r { ([235u8, 52, 70], r) } else if d <= ring { ([255, 255, 255], ring) } else { continue };
+            let a = (edge - d + 0.5).clamp(0.0, 1.0); // soft edge
+            let i = ((y * n + x) * 4) as usize;
+            for c in 0..3 { out[i + c] = (col[c] as f32 * a + out[i + c] as f32 * (1.0 - a)) as u8; }
+            out[i + 3] = out[i + 3].max((a * 255.0) as u8);
+        }
+    }
+    out
+}
+
+fn icons<T>(bytes: &[u8], n: u32, make: impl Fn(Vec<u8>, u32) -> T) -> (T, T) {
+    (make(bytes.to_vec(), n), make(with_badge(bytes, n), n))
+}
+
+fn beep_async(freq: u32, ms: u32, times: u32) {
+    std::thread::spawn(move || for i in 0..times {
+        if i > 0 { std::thread::sleep(Duration::from_millis(40)); }
+        beep(freq, ms);
+    });
+}
 
 fn send_ctrl_v() {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -417,7 +479,7 @@ fn short_verdict(v: &str) -> String {
 }
 
 impl App {
-    fn new(cfg: Config, hotkey_ok: bool) -> Self {
+    fn new(cfg: Config, hotkey_ok: bool, proxy: EventLoopProxy<UserEvent>) -> Self {
         let dark = match cfg.theme.as_str() { "dark" => true, "light" => false, _ => theme::system_dark() };
         let entries = list::load(&cfg.output_dir);
         App {
@@ -435,12 +497,17 @@ impl App {
             hover: None,
             tray: None,
             ids: None,
-            win_icons: (rgba_win(include_bytes!("../assets/icon_idle.rgba"), 64), rgba_win(include_bytes!("../assets/icon_rec.rgba"), 64)),
-            tray_icons: (rgba_tray(include_bytes!("../assets/tray_idle.rgba"), 32), rgba_tray(include_bytes!("../assets/tray_rec.rgba"), 32)),
+            win_icons: icons(include_bytes!("../assets/icon_idle.rgba"), 64, |b, n| WinIcon::from_rgba(b, n, n).expect("icon")),
+            tray_icons: icons(include_bytes!("../assets/tray_idle.rgba"), 32, |b, n| tray_icon::Icon::from_rgba(b, n, n).expect("tray icon")),
             hotkey_ok,
             auto_ui: cfg.auto_stop,
             auto: None,
-            pending: None,
+            pending: Vec::new(),
+            proxy,
+            saving: false,
+            quit_after_save: false,
+            glyphs: ui::Glyphs::default(),
+            wheel: 0.0,
             entries,
             scroll: 0,
             playing: None,
@@ -469,8 +536,8 @@ impl App {
 
     fn toggle(&mut self) {
         if self.rec.is_some() {
-            let _ = self.stop();
-        } else {
+            self.stop();
+        } else if !self.saving {
             let a = if self.auto_ui { Some(Auto::new(2.0, 8.0, MAX_SECS as f32, false)) } else { None };
             self.start(a);
         }
@@ -497,21 +564,53 @@ impl App {
         self.redraw();
     }
 
-    /// Ends the take, cleans and saves it. The JSON result also goes to a waiting remote caller.
-    fn stop(&mut self) -> serde_json::Value {
+    /// Ends the take. Cleanup and saving run on a worker thread so the window stays live;
+    /// `saved` finishes up and answers any waiting remote callers.
+    fn stop(&mut self) {
         use serde_json::json;
-        let Some(rec) = self.rec.take() else { return json!({"ok": false, "error": "not recording"}) };
+        let Some(rec) = self.rec.take() else {
+            // while the last take is still saving, its result answers this caller too
+            if !self.saving { self.reply_all(json!({"ok": false, "error": "not recording"})); }
+            return;
+        };
         let auto = self.auto.take();
         drop(rec.stream);
         self.level = 0.0;
         self.hold = 0.0;
-        beep(440, 80);
+        beep_async(440, 80, 1);
         self.set_recording_icons(false);
         self.status = Status::Cleaning;
-        self.draw();
-        let samples = rec.buf.lock().unwrap().clone();
-        let raw = resample(&samples, rec.rate);
-        let result = match finish(&settings(&self.cfg), &raw) {
+        self.saving = true;
+        self.redraw();
+        let samples = std::mem::take(&mut *rec.buf.lock().unwrap());
+        let (st, proxy, rate) = (settings(&self.cfg), self.proxy.clone(), rec.rate);
+        let paste = auto.as_ref().map(|a| a.paste).unwrap_or(false);
+        let heard = auto.as_ref().map(|a| a.last_voice.is_some()).unwrap_or(true);
+        std::thread::spawn(move || {
+            let raw = resample(samples, rate);
+            let r = finish(&st, raw);
+            if paste && r.is_ok() {
+                std::thread::sleep(Duration::from_millis(250));
+                send_ctrl_v();
+            }
+            let _ = proxy.send_event(UserEvent::Saved(r, paste, heard));
+        });
+    }
+
+    /// Quit, but never mid-take: a running take is saved first.
+    fn quit(&mut self, el: &ActiveEventLoop) {
+        if self.rec.is_some() { self.stop(); }
+        if self.saving { self.quit_after_save = true; } else { el.exit(); }
+    }
+
+    fn reply_all(&mut self, v: serde_json::Value) {
+        for tx in self.pending.drain(..) { let _ = tx.send(v.clone()); }
+    }
+
+    fn saved(&mut self, el: &ActiveEventLoop, r: Result<(PathBuf, dsp::Report), String>, pasted: bool, heard: bool) {
+        use serde_json::json;
+        self.saving = false;
+        let result = match r {
             Ok((p, report)) => {
                 log(&format!("saved {} | {}", p.display(), report.text()));
                 self.status = Status::Done {
@@ -519,14 +618,7 @@ impl App {
                     detail: if report.is_ok() { "Copied to clipboard".into() } else { report.hint().into() },
                     warn: !report.is_ok(),
                 };
-                if report.is_ok() { beep(660, 80); } else { for _ in 0..3 { beep(220, 90); } }
-                let mut pasted = false;
-                if auto.as_ref().map(|a| a.paste).unwrap_or(false) {
-                    std::thread::sleep(Duration::from_millis(250));
-                    send_ctrl_v();
-                    pasted = true;
-                }
-                let heard = auto.as_ref().map(|a| a.last_voice.is_some()).unwrap_or(true);
+                if report.is_ok() { beep_async(660, 80, 1); } else { beep_async(220, 90, 3); }
                 json!({
                     "ok": true,
                     "path": p.to_string_lossy(),
@@ -543,16 +635,16 @@ impl App {
             }
             Err(e) => {
                 log(&format!("save failed: {e}"));
-                self.status = Status::Done { title: "Save failed".into(), detail: e.clone(), warn: true };
-                beep(200, 300);
+                self.status = Status::Done { title: "Not saved".into(), detail: e.clone(), warn: true };
+                beep_async(200, 300, 1);
                 json!({"ok": false, "error": e})
             }
         };
         self.refresh_list();
         self.scroll = 0;
-        if let Some(tx) = self.pending.take() { let _ = tx.send(result.clone()); }
+        self.reply_all(result);
         self.redraw();
-        result
+        if self.quit_after_save { el.exit(); }
     }
 
     fn open_folder(&self) {
@@ -571,25 +663,19 @@ impl App {
     fn tick(&mut self) {
         let Some(rec) = &self.rec else { return };
         let elapsed = rec.started.elapsed();
-        if elapsed.as_secs() >= MAX_SECS { let _ = self.stop(); return; }
+        if elapsed.as_secs() >= MAX_SECS { self.stop(); return; }
         let peak = f32::from_bits(LEVEL.swap(0, Ordering::Relaxed));
         self.level = if peak > self.level { peak } else { self.level * 0.8 + peak * 0.2 };
         if peak >= self.hold { self.hold = peak; self.hold_age = 0; } else { self.hold_age += 1; if self.hold_age > 30 { self.hold *= 0.9; } }
         let mut stop_now = false;
         if let Some(a) = &mut self.auto {
-            a.peaks.push(peak);
-            // room-noise floor: 20th percentile of everything heard so far; voice must clear 3x that
-            let mut v = a.peaks.clone();
-            let k = v.len() / 5;
-            v.select_nth_unstable_by(k, |x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-            let thr = (v[k] * 3.0).clamp(0.02, 0.06);
-            if peak > thr { a.run += 1; if a.run >= 3 { a.last_voice = Some(Instant::now()); } } else { a.run = 0; }
+            a.feed(peak);
             stop_now = match a.last_voice {
                 Some(lv) => lv.elapsed().as_secs_f32() >= a.silence,
                 None => elapsed.as_secs_f32() >= a.wait,
             } || elapsed.as_secs_f32() >= a.max;
         }
-        if stop_now { let _ = self.stop(); return; }
+        if stop_now { self.stop(); return; }
         self.redraw();
     }
 
@@ -649,16 +735,24 @@ impl App {
             scroll: self.scroll,
             playing: playing_row,
         };
-        ui::draw(pm, window.scale_factor() as f32, &self.font, &self.pal, &view);
+        ui::draw(pm, window.scale_factor() as f32, &self.font, &mut self.glyphs, &self.pal, &view);
         if let Some(surface) = self.surface.as_mut() {
             if let Err(e) = surface.present(pm) { log(&format!("present failed: {e}")); }
         }
     }
 
-    fn entry_at(&self, visible: usize) -> Option<&list::Entry> { self.entries.get(self.scroll + visible) }
+    /// The entry in a visible row, if its file still exists (otherwise the list is refreshed).
+    fn entry_at(&mut self, visible: usize) -> Option<list::Entry> {
+        let e = self.entries.get(self.scroll + visible)?.clone();
+        if e.path.exists() { return Some(e); }
+        self.refresh_list();
+        self.status = Status::Done { title: "File is gone".into(), detail: format!("{} was moved or deleted", e.name), warn: true };
+        self.redraw();
+        None
+    }
 
     fn copy_entry(&mut self, visible: usize) {
-        let Some(e) = self.entry_at(visible).cloned() else { return };
+        let Some(e) = self.entry_at(visible) else { return };
         self.status = match set_clipboard_file(&e.path) {
             Ok(()) => Status::Done { title: "Copied".into(), detail: format!("{}  (paste with Ctrl+V)", e.name), warn: false },
             Err(err) => Status::Done { title: "Copy failed".into(), detail: err, warn: true },
@@ -666,7 +760,7 @@ impl App {
     }
 
     fn toggle_play(&mut self, visible: usize) {
-        let Some(e) = self.entry_at(visible).cloned() else { return };
+        let Some(e) = self.entry_at(visible) else { return };
         let now_playing = self.playing.as_ref().map(|(n, until)| n == &e.name && Instant::now() < *until).unwrap_or(false);
         if now_playing {
             play_file(None);
@@ -678,7 +772,7 @@ impl App {
     }
 
     fn start_drag(&mut self, visible: usize) {
-        let Some(e) = self.entry_at(visible).cloned() else { return };
+        let Some(e) = self.entry_at(visible) else { return };
         self.press = None;
         self.left_down = false;
         let r = drag_file(&e.path);
@@ -704,8 +798,8 @@ impl App {
                 }));
             }
             "start" | "record" => {
-                if self.rec.is_some() {
-                    let _ = tx.send(json!({"ok": false, "error": "already recording"}));
+                if self.rec.is_some() || self.saving {
+                    let _ = tx.send(json!({"ok": false, "error": if self.saving { "still saving the last take" } else { "already recording" }}));
                     return;
                 }
                 let auto = if cmd == "record" || req["auto_stop"].as_bool() == Some(true) {
@@ -723,12 +817,13 @@ impl App {
                     let detail = match &self.status { Status::Done { detail, .. } => detail.clone(), _ => "could not start".into() };
                     let _ = tx.send(json!({"ok": false, "error": format!("microphone problem: {detail}")}));
                 } else if cmd == "record" {
-                    self.pending = Some(tx); // answered when the take ends
+                    self.pending.push(tx); // answered when the take ends
                 } else {
                     let _ = tx.send(json!({"ok": true, "recording": true}));
                 }
             }
-            "stop" => { let r = self.stop(); let _ = tx.send(r); }
+            "stop" => { self.pending.push(tx); self.stop(); }
+            "show" => { self.show(); let _ = tx.send(json!({"ok": true})); }
             "list" => {
                 self.refresh_list();
                 let n = req["count"].as_u64().unwrap_or(10).min(100) as usize;
@@ -786,6 +881,7 @@ impl ApplicationHandler<UserEvent> for App {
         match ev {
             UserEvent::Hotkey => self.toggle(),
             UserEvent::Cmd(req, tx) => self.command(req, tx),
+            UserEvent::Saved(r, pasted, heard) => self.saved(el, r, pasted, heard),
             UserEvent::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) => self.show(),
             UserEvent::Tray(_) => {}
             UserEvent::Menu(e) => {
@@ -793,7 +889,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if e.id == ids[0] { self.toggle(); }
                     else if e.id == ids[1] { self.show(); }
                     else if e.id == ids[2] { self.open_folder(); }
-                    else if e.id == ids[3] { el.exit(); }
+                    else if e.id == ids[3] { self.quit(el); }
                 }
             }
         }
@@ -825,7 +921,10 @@ impl ApplicationHandler<UserEvent> for App {
                         winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                     };
                     let max = self.entries.len().saturating_sub(ui::ROWS_VIS) as i64;
-                    let next = (self.scroll as i64 - dy.round().max(-3.0).min(3.0) as i64).clamp(0, max);
+                    self.wheel += dy; // trackpads send fractions of a line
+                    let steps = self.wheel.trunc();
+                    self.wheel -= steps;
+                    let next = (self.scroll as i64 - steps.clamp(-3.0, 3.0) as i64).clamp(0, max);
                     if next as usize != self.scroll { self.scroll = next as usize; self.redraw(); }
                 }
             }
@@ -834,7 +933,7 @@ impl ApplicationHandler<UserEvent> for App {
                 match self.hover {
                     Some(ui::Hit::Record) => self.toggle(),
                     Some(ui::Hit::Folder) => self.open_folder(),
-                    Some(ui::Hit::Quit) => el.exit(),
+                    Some(ui::Hit::Quit) => self.quit(el),
                     Some(ui::Hit::Auto) => { self.auto_ui = !self.auto_ui; self.redraw(); }
                     Some(h @ (ui::Hit::Row(_) | ui::Hit::Play(_))) => self.press = Some((h, self.mouse)),
                     None => {}
@@ -906,7 +1005,7 @@ fn main() {
         let (Some(inp), Some(out)) = (args.get(i + 1), args.get(i + 2)) else { return };
         match read_wav_mono(inp) {
             Ok((x, sr)) => {
-                let (y, rep) = dsp::clean(&resample(&x, sr), OUT_RATE);
+                let (y, rep) = dsp::clean(resample(x, sr), OUT_RATE);
                 let _ = write_wav(Path::new(out), &y);
                 print_out(&format!("{:?} snr={:.1}dB voice={:.1}dBFS gain={:.1}dB secs={:.2} | {}", rep.verdict, rep.snr_db, rep.voice_db, rep.gain_db, rep.secs, rep.text()));
             }
@@ -922,8 +1021,8 @@ fn main() {
             Ok(rec) => {
                 std::thread::sleep(Duration::from_secs(secs));
                 drop(rec.stream);
-                let raw = resample(&rec.buf.lock().unwrap().clone(), rec.rate);
-                match finish(&settings(&cfg), &raw) {
+                let raw = resample(std::mem::take(&mut *rec.buf.lock().unwrap()), rec.rate);
+                match finish(&settings(&cfg), raw) {
                     Ok((p, r)) => print_out(&format!("OK {} | {}", p.display(), r.text())),
                     Err(e) => print_out(&format!("FAIL {e}")),
                 }
@@ -937,10 +1036,9 @@ fn main() {
     unsafe {
         let _ = CreateMutexW(None, true, w!("ScribbleSingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("Scribble")) {
-                let _ = ShowWindow(h, SW_RESTORE);
-                let _ = SetForegroundWindow(h);
-            }
+            // ask the running copy over the control pipe (a folder window can also be titled "Scribble")
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = ctl::call_with(&serde_json::json!({"cmd": "show"}), false);
             return;
         }
     }
@@ -963,7 +1061,7 @@ fn main() {
     TrayIconEvent::set_event_handler(Some(move |e| { let _ = p.send_event(UserEvent::Tray(e)); }));
     let p = proxy.clone();
     MenuEvent::set_event_handler(Some(move |e| { let _ = p.send_event(UserEvent::Menu(e)); }));
-    let p = proxy;
+    let p = proxy.clone();
     ctl::serve(move |req| {
         let (tx, rx) = std::sync::mpsc::channel();
         if p.send_event(UserEvent::Cmd(req, tx)).is_err() { return serde_json::json!({"ok": false, "error": "Scribble is shutting down"}); }
@@ -971,7 +1069,7 @@ fn main() {
     });
 
     log(&format!("running, hotkey {} ({}), out {}", cfg.hotkey, if hotkey_ok { "ok" } else { "unavailable" }, cfg.output_dir.display()));
-    let mut app = App::new(cfg, hotkey_ok);
+    let mut app = App::new(cfg, hotkey_ok, proxy);
     let _ = event_loop.run_app(&mut app);
     drop(manager);
 }

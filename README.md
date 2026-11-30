@@ -4,7 +4,7 @@
 
 Press a hotkey, hum an idea, press it again. Scribble saves a cleaned-up WAV and puts the
 file on your clipboard, so `Ctrl+V` pastes it into Explorer, a chat box, or a DAW project folder.
-Small native Rust app (about 2 MB), no installer, no network port, no telemetry. The window is a
+Small native Rust app (about 1.2 MB), no installer, no network port, no telemetry. The window is a
 compact frosted-glass panel (Windows acrylic) that follows your light or dark theme, with a
 drag-and-drop list of your recent takes on the right. The logo is a faceted bird whose wings are
 scissor blades, with a smaller bird in each blade (a fractal).
@@ -93,7 +93,8 @@ Needs Rust and the Windows SDK resource compiler (installed with Visual Studio B
 ## Credits
 
 The glass window, palette and font setup follow the same approach as Snipping Tool UL.
-Open Sans is bundled under the SIL Open Font License (`assets/OpenSans-OFL.txt`).
+Open Sans is bundled under the SIL Open Font License (`assets/OpenSans-OFL.txt`), cut down
+to the basic Latin characters the window uses (about 9 KB).
 
 ## License
 

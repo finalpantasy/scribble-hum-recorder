@@ -76,90 +76,107 @@ impl Biquad {
     }
 }
 
-/// In-place radix-2 FFT. `inverse` does not scale.
-fn fft(re: &mut [f32], im: &mut [f32], inverse: bool) {
-    let n = re.len();
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 { j ^= bit; bit >>= 1; }
-        j ^= bit;
-        if i < j { re.swap(i, j); im.swap(i, j); }
-    }
-    let mut len = 2;
-    while len <= n {
-        let ang = 2.0 * PI / len as f64 * if inverse { 1.0 } else { -1.0 };
-        let (wr, wi) = (ang.cos() as f32, ang.sin() as f32);
-        for start in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0f32, 0.0f32);
-            for k in 0..len / 2 {
-                let (a, b) = (start + k, start + k + len / 2);
-                let tr = re[b] * cr - im[b] * ci;
-                let ti = re[b] * ci + im[b] * cr;
-                re[b] = re[a] - tr; im[b] = im[a] - ti;
-                re[a] += tr; im[a] += ti;
-                let ncr = cr * wr - ci * wi;
-                ci = cr * wi + ci * wr;
-                cr = ncr;
-            }
-        }
-        len <<= 1;
-    }
-}
-
 const N: usize = 2048;
 const HOP: usize = N / 4;
+
+/// Radix-2 FFT of size N with a precomputed twiddle table (exact angles, no drifting recurrence).
+struct Fft {
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl Fft {
+    fn new() -> Self {
+        let a = |k: usize| 2.0 * PI * k as f64 / N as f64;
+        Fft { cos: (0..N / 2).map(|k| a(k).cos() as f32).collect(), sin: (0..N / 2).map(|k| a(k).sin() as f32).collect() }
+    }
+
+    /// In place. `inverse` does not scale.
+    fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
+        let mut j = 0usize;
+        for i in 1..N {
+            let mut bit = N >> 1;
+            while j & bit != 0 { j ^= bit; bit >>= 1; }
+            j ^= bit;
+            if i < j { re.swap(i, j); im.swap(i, j); }
+        }
+        let sign = if inverse { 1.0 } else { -1.0 };
+        let mut len = 2;
+        while len <= N {
+            let (half, step) = (len / 2, N / len);
+            for start in (0..N).step_by(len) {
+                for k in 0..half {
+                    let (cr, ci) = (self.cos[k * step], sign * self.sin[k * step]);
+                    let (a, b) = (start + k, start + k + half);
+                    let tr = re[b] * cr - im[b] * ci;
+                    let ti = re[b] * ci + im[b] * cr;
+                    re[b] = re[a] - tr; im[b] = im[a] - ti;
+                    re[a] += tr; im[a] += ti;
+                }
+            }
+            len <<= 1;
+        }
+    }
+}
 
 fn hann() -> Vec<f32> {
     (0..N).map(|i| (0.5 - 0.5 * (2.0 * PI * i as f64 / N as f64).cos()) as f32).collect()
 }
 
 /// Spectral subtraction; noise spectrum = mean of the quietest frames.
-fn denoise(x: &[f32]) -> Vec<f32> {
-    if x.len() < N * 3 { return x.to_vec(); }
-    let win = hann();
+/// Memory stays at a few frames: frame energy comes from the time domain (Parseval), the noise
+/// profile from re-transforming only the quiet frames, then one streaming pass applies it.
+fn denoise(x: Vec<f32>) -> Vec<f32> {
+    if x.len() < N * 3 { return x; }
+    let (fft, win) = (Fft::new(), hann());
     let nframes = (x.len() + N) / HOP + 1;
     let mut padded = vec![0f32; N + x.len() + N * 2];
-    padded[N..N + x.len()].copy_from_slice(x);
-    let mut mags: Vec<Vec<f32>> = Vec::with_capacity(nframes);
-    let mut spec: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(nframes);
-    let mut energy: Vec<f32> = Vec::with_capacity(nframes);
-    for f in 0..nframes {
+    padded[N..N + x.len()].copy_from_slice(&x);
+    let len = x.len();
+    drop(x);
+    let (mut re, mut im) = (vec![0f32; N], vec![0f32; N]);
+    let load = |f: usize, re: &mut Vec<f32>, im: &mut Vec<f32>| {
         let off = f * HOP;
-        let mut re: Vec<f32> = (0..N).map(|i| padded[off + i] * win[i]).collect();
-        let mut im = vec![0f32; N];
-        fft(&mut re, &mut im, false);
-        let m: Vec<f32> = (0..N / 2 + 1).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt()).collect();
-        energy.push(m.iter().map(|v| v * v).sum());
-        mags.push(m);
-        spec.push((re, im));
-    }
-    // noise profile from the quietest ~10% of frames that lie inside the real signal
+        for i in 0..N { re[i] = padded[off + i] * win[i]; im[i] = 0.0; }
+        fft.run(re, im, false);
+    };
+    // pass 1: windowed frame energy (proportional to spectral energy)
+    let energy: Vec<f32> = (0..nframes)
+        .map(|f| { let off = f * HOP; (0..N).map(|i| { let v = padded[off + i] * win[i]; v * v }).sum() })
+        .collect();
+    // pass 2: noise profile from the quietest ~10% of frames that lie inside the real signal
     let lo = N / HOP;
     let hi = nframes.saturating_sub(N / HOP);
     let mut idx: Vec<usize> = (lo..hi.max(lo + 1)).collect();
-    idx.sort_by(|a, b| energy[*a].partial_cmp(&energy[*b]).unwrap());
+    idx.sort_by(|a, b| energy[*a].total_cmp(&energy[*b]));
     let take = (idx.len() / 10).max(4).min(idx.len());
     let mut noise = vec![0f32; N / 2 + 1];
-    for &f in &idx[..take] { for k in 0..noise.len() { noise[k] += mags[f][k] / take as f32; } }
+    for &f in &idx[..take] {
+        load(f, &mut re, &mut im);
+        for (k, n) in noise.iter_mut().enumerate() { *n += (re[k] * re[k] + im[k] * im[k]).sqrt() / take as f32; }
+    }
     // smooth across bins
     let src = noise.clone();
     for k in 2..noise.len() - 2 { noise[k] = (src[k - 2] + src[k - 1] + src[k] + src[k + 1] + src[k + 2]) / 5.0; }
 
-    let mut out = vec![0f32; padded.len()];
+    // pass 3: subtract and overlap-add
+    let mut out = vec![0f32; N + len + N * 2];
+    let scale = 1.0 / (N as f32 * 1.5); // 1/N for the inverse FFT, 1.5 = Hann^2 overlap sum at 75%
     for f in 0..nframes {
-        let (re, im) = &mut spec[f];
+        load(f, &mut re, &mut im);
         for k in 0..=N / 2 {
-            let m = mags[f][k];
-            let g = if m > 1e-9 { ((m - 1.6 * noise[k]).max(0.08 * m)) / m } else { 1.0 };
+            let m = (re[k] * re[k] + im[k] * im[k]).sqrt();
+            let g = if m > 1e-9 { (m - 1.6 * noise[k]).max(0.08 * m) / m } else { 1.0 };
             re[k] *= g; im[k] *= g;
             if k > 0 && k < N / 2 { re[N - k] *= g; im[N - k] *= g; }
         }
-        fft(re, im, true);
+        fft.run(&mut re, &mut im, true);
         let off = f * HOP;
-        for i in 0..N { out[off + i] += re[i] / N as f32 * win[i] / 1.5; }
+        for i in 0..N { out[off + i] += re[i] * win[i] * scale; }
     }
-    out[N..N + x.len()].to_vec()
+    out.truncate(N + len);
+    out.drain(..N);
+    out
 }
 
 /// 10 ms block RMS values.
@@ -170,18 +187,21 @@ fn block_rms(x: &[f32], block: usize) -> Vec<f32> {
 fn quantile(v: &[f32], q: f32) -> f32 {
     if v.is_empty() { return 0.0; }
     let mut s = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    s.sort_by(|a, b| a.total_cmp(b));
     s[((s.len() - 1) as f32 * q) as usize]
 }
 
 fn db(x: f32) -> f32 { 20.0 * x.max(1e-9).log10() }
 
-pub fn clean(input: &[f32], fs: u32) -> (Vec<f32>, Report) {
+/// Consumes the take so long recordings are filtered in place instead of copied.
+pub fn clean(mut hp: Vec<f32>, fs: u32) -> (Vec<f32>, Report) {
     let block = (fs / 100) as usize;
     // remove DC, then 4th-order high-pass at 80 Hz (fans, desk thumps)
-    let mean = input.iter().sum::<f32>() / input.len().max(1) as f32;
     let (mut h1, mut h2) = (Biquad::highpass(fs as f64, 80.0, 0.5412), Biquad::highpass(fs as f64, 80.0, 1.3066));
-    let hp: Vec<f32> = input.iter().map(|&s| h2.run(h1.run((s - mean) as f64)) as f32).collect();
+    // a glitching driver can hand over NaN or inf: treat those samples as silence
+    for s in hp.iter_mut() { if !s.is_finite() { *s = 0.0; } }
+    let mean = hp.iter().sum::<f32>() / hp.len().max(1) as f32;
+    for s in hp.iter_mut() { *s = h2.run(h1.run((*s - mean) as f64)) as f32; }
 
     // judge the take before denoising
     let rms = block_rms(&hp, block);
@@ -190,7 +210,7 @@ pub fn clean(input: &[f32], fs: u32) -> (Vec<f32>, Report) {
     let voice_db = db(voice_rms);
     let snr = db(voice_rms) - db(noise_rms);
 
-    let dn = denoise(&hp);
+    let mut dn = denoise(hp);
 
     // trim to the active region
     let rms2 = block_rms(&dn, block);
@@ -205,7 +225,9 @@ pub fn clean(input: &[f32], fs: u32) -> (Vec<f32>, Report) {
         }
         _ => (0, dn.len()),
     };
-    let mut out: Vec<f32> = dn[s..e].to_vec();
+    dn.truncate(e);
+    dn.drain(..s);
+    let mut out = dn;
 
     // fades and normalize
     let fade = (fs / 100) as usize;

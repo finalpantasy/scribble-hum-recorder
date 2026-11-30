@@ -73,23 +73,15 @@ def render(size, max_depth=3):
         d.polygon([(x * big / S, y * big / S) for x, y in pts], fill=col + (255,))
     return img.resize((size, size), Image.LANCZOS)
 
-def rec_variant(size, depth):
-    im = render(size, depth)
-    d = ImageDraw.Draw(im)
-    r = size * 0.22
-    cx, cy = size - r - size * 0.03, size - r - size * 0.03
-    d.ellipse([cx - r - size * 0.04, cy - r - size * 0.04, cx + r + size * 0.04, cy + r + size * 0.04], fill=(255, 255, 255, 255))
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(235, 52, 70, 255))
-    return im
 
 if __name__ == "__main__":
     here = os.path.dirname(os.path.abspath(__file__))
     render(512).save(os.path.join(here, "scribble-logo.png"))
     render(256).save(os.path.join(here, "scribble.ico"),
-                     sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-    for name, size, depth, fn in (("icon_idle", 64, 2, None), ("icon_rec", 64, 2, rec_variant),
-                                  ("tray_idle", 32, 1, None), ("tray_rec", 32, 1, rec_variant)):
-        im = fn(size, depth) if fn else render(size, depth)
+                     sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (256, 256)])
+    # recording variants (red badge) are drawn at runtime by the app
+    for name, size, depth in (("icon_idle", 64, 2), ("tray_idle", 32, 1)):
+        im = render(size, depth)
         open(os.path.join(here, name + ".rgba"), "wb").write(im.convert("RGBA").tobytes())
     paths = "".join(
         '<polygon points="%s" fill="rgb%s"/>' % (" ".join("%.1f,%.1f" % p for p in pts), col)

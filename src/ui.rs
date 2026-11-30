@@ -73,10 +73,24 @@ pub struct View<'a> {
 
 fn color(c: Rgb, a: u8) -> Color { Color::from_rgba8(c.0, c.1, c.2, a) }
 
+/// Rasterized glyphs, keyed by character and pixel size: text is redrawn 20 times a second while recording.
+#[derive(Default)]
+pub struct Glyphs {
+    map: std::collections::HashMap<(char, u32), (fontdue::Metrics, Vec<u8>)>,
+}
+
+impl Glyphs {
+    fn get(&mut self, font: &Font, ch: char, px: f32) -> &(fontdue::Metrics, Vec<u8>) {
+        if self.map.len() > 2048 { self.map.clear(); }
+        self.map.entry((ch, px.to_bits())).or_insert_with(|| font.rasterize(ch, px))
+    }
+}
+
 pub struct Canvas<'a> {
     pub pm: &'a mut Pixmap,
     pub s: f32,
     pub font: &'a Font,
+    pub g: &'a mut Glyphs,
 }
 
 impl Canvas<'_> {
@@ -108,8 +122,9 @@ impl Canvas<'_> {
         if let Some(p) = PathBuilder::from_circle(cx * self.s, cy * self.s, r * self.s) { self.fill(&p, c); }
     }
 
-    fn text_width(&self, s: &str, px: f32) -> f32 {
-        s.chars().map(|ch| self.font.metrics(ch, px * self.s).advance_width).sum::<f32>() / self.s
+    fn text_width(&mut self, s: &str, px: f32) -> f32 {
+        let fpx = px * self.s;
+        s.chars().map(|ch| self.g.get(self.font, ch, fpx).0.advance_width).sum::<f32>() / self.s
     }
 
     /// Draws `s` with its top at `y`; returns the logical width. Truncates with an ellipsis past `max_w`.
@@ -125,7 +140,8 @@ impl Canvas<'_> {
         let mut cx = x * self.s;
         let (pw, ph) = (self.pm.width() as i32, self.pm.height() as i32);
         for ch in text.chars() {
-            let (m, bmp) = self.font.rasterize(ch, fpx);
+            let (m, bmp) = self.g.get(self.font, ch, fpx);
+            let (m, bmp) = (*m, bmp.as_slice());
             let gx = (cx + m.xmin as f32).round() as i32;
             let gy = (base - m.height as f32 - m.ymin as f32).round() as i32;
             let data = self.pm.data_mut();
@@ -157,9 +173,9 @@ impl Canvas<'_> {
     }
 }
 
-pub fn draw(pm: &mut Pixmap, scale: f32, font: &Font, pal: &Palette, v: &View) {
+pub fn draw(pm: &mut Pixmap, scale: f32, font: &Font, g: &mut Glyphs, pal: &Palette, v: &View) {
     pm.fill(Color::TRANSPARENT);
-    let mut c = Canvas { pm, s: scale, font };
+    let mut c = Canvas { pm, s: scale, font, g };
     // body tint over the acrylic backdrop
     c.rrect(0.0, 0.0, W, H, 0.0, color(pal.base, pal.tint));
     c.rrect(LW, 10.0, 1.0, H - 20.0, 0.5, color(pal.border, 110));
