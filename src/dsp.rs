@@ -49,12 +49,40 @@ impl Report {
     }
 }
 
-struct Biquad {
+pub(crate) struct Biquad {
     b0: f64, b1: f64, b2: f64, a1: f64, a2: f64,
     x1: f64, x2: f64, y1: f64, y2: f64,
 }
 
 impl Biquad {
+    pub(crate) fn lowpass(fs: f64, f0: f64, q: f64) -> Self {
+        let w = 2.0 * PI * f0 / fs;
+        let (s, c) = (w.sin(), w.cos());
+        let a0 = 1.0 + s / (2.0 * q);
+        Biquad {
+            b0: (1.0 - c) / 2.0 / a0,
+            b1: (1.0 - c) / a0,
+            b2: (1.0 - c) / 2.0 / a0,
+            a1: -2.0 * c / a0,
+            a2: (1.0 - s / (2.0 * q)) / a0,
+            x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0,
+        }
+    }
+
+    pub(crate) fn notch(fs: f64, f0: f64, q: f64) -> Self {
+        let w = 2.0 * PI * f0 / fs;
+        let (s, c) = (w.sin(), w.cos());
+        let a0 = 1.0 + s / (2.0 * q);
+        Biquad {
+            b0: 1.0 / a0,
+            b1: -2.0 * c / a0,
+            b2: 1.0 / a0,
+            a1: -2.0 * c / a0,
+            a2: (1.0 - s / (2.0 * q)) / a0,
+            x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0,
+        }
+    }
+
     fn highpass(fs: f64, f0: f64, q: f64) -> Self {
         let w = 2.0 * PI * f0 / fs;
         let (s, c) = (w.sin(), w.cos());
@@ -69,7 +97,7 @@ impl Biquad {
             x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0,
         }
     }
-    fn run(&mut self, x: f64) -> f64 {
+    pub(crate) fn run(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
         self.x2 = self.x1; self.x1 = x; self.y2 = self.y1; self.y1 = y;
         y

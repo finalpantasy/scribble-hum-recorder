@@ -5,6 +5,8 @@
 mod ctl;
 mod dsp;
 mod list;
+mod pitch;
+mod prefs;
 mod store;
 mod surface;
 mod theme;
@@ -65,6 +67,8 @@ struct Config {
     always_on_top: bool,
     theme: String,
     auto_stop: bool,
+    midi: bool,
+    mic: String,
 }
 
 fn default_out_dir() -> PathBuf {
@@ -92,7 +96,13 @@ fn load_config() -> Config {
              # auto (follow Windows), dark or light\r\n\
              theme = \"auto\"\r\n\
              # Stop recording by itself when you go quiet (also a switch in the window)\r\n\
-             auto_stop = false\r\n",
+             auto_stop = false\r\n\
+             # Find the hummed notes and save a .mid file next to each take\r\n\
+             midi = true\r\n\
+             # Microphone by name (pick it in the window). Empty = the Windows default\r\n\
+             mic = ''\r\n\
+             # Short beeps when a take starts and when something goes wrong\r\n\
+             sounds = true\r\n",
         );
     }
     let mut c = Config {
@@ -105,6 +115,8 @@ fn load_config() -> Config {
         always_on_top: true,
         theme: "auto".into(),
         auto_stop: false,
+        midi: true,
+        mic: String::new(),
     };
     if let Ok(txt) = std::fs::read_to_string(&path) {
         for line in txt.lines() {
@@ -124,6 +136,9 @@ fn load_config() -> Config {
                 "always_on_top" => c.always_on_top = b(&val),
                 "theme" => c.theme = val.to_ascii_lowercase(),
                 "auto_stop" => c.auto_stop = b(&val),
+                "midi" => c.midi = b(&val),
+                "mic" => c.mic = val,
+                "sounds" => SOUNDS.store(b(&val), std::sync::atomic::Ordering::Relaxed),
                 _ => {}
             }
         }
@@ -182,9 +197,17 @@ where
     .map_err(|e| e.to_string())
 }
 
-fn start_rec() -> Result<Rec, String> {
+/// `mic` is a device name from the picker; empty, or a mic that is gone, means the Windows default.
+fn start_rec(mic: &str) -> Result<Rec, String> {
     let host = cpal::default_host();
-    let dev = host.default_input_device().ok_or("no default input device")?;
+    let chosen = if mic.is_empty() {
+        None
+    } else {
+        let d = host.input_devices().ok().and_then(|mut it| it.find(|d| d.name().map(|n| n == mic).unwrap_or(false)));
+        if d.is_none() { log(&format!("mic '{mic}' not found, using the default")); }
+        d
+    };
+    let dev = match chosen { Some(d) => d, None => host.default_input_device().ok_or("no default input device")? };
     let sc = dev.default_input_config().map_err(|e| e.to_string())?;
     let rate = sc.sample_rate().0;
     let fmt = sc.sample_format();
@@ -281,16 +304,58 @@ fn set_clipboard_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn beep(freq: u32, ms: u32) { unsafe { let _ = Beep(freq, ms); } }
+/// The `sounds` setting; off silences every beep.
+static SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-struct Settings { dir: PathBuf, keep: store::Keep, keep_raw: store::Keep, clean: bool }
+fn beep(freq: u32, ms: u32) {
+    if !SOUNDS.load(std::sync::atomic::Ordering::Relaxed) { return; }
+    unsafe { let _ = Beep(freq, ms); } }
+
+struct Settings { dir: PathBuf, keep: store::Keep, keep_raw: store::Keep, clean: bool, midi: bool }
 
 fn settings(c: &Config) -> Settings {
-    Settings { dir: c.output_dir.clone(), keep: c.keep, keep_raw: c.keep_raw, clean: c.clean }
+    Settings { dir: c.output_dir.clone(), keep: c.keep, keep_raw: c.keep_raw, clean: c.clean, midi: c.midi }
 }
 
-/// Cleans up, writes the WAV(s), prunes old files, sets the clipboard.
-fn finish(st: &Settings, raw: Vec<f32>) -> Result<(PathBuf, dsp::Report), String> {
+/// A saved take.
+struct Take {
+    path: PathBuf,
+    report: dsp::Report,
+    melody: pitch::Melody,
+    midi: Option<PathBuf>,
+}
+
+/// JSON fields describing the melody (shared by the save reply and the notes tool).
+fn melody_json(m: &pitch::Melody, midi: Option<&Path>) -> serde_json::Value {
+    serde_json::json!({
+        "notes": m.notes.iter().map(|n| serde_json::json!({
+            "note": pitch::name(n.midi), "midi": n.midi,
+            "start": (n.start * 100.0).round() / 100.0, "seconds": (n.dur * 100.0).round() / 100.0,
+        })).collect::<Vec<_>>(),
+        "melody": m.text(),
+        "bpm": m.bpm,
+        "midi": midi.map(|p| p.to_string_lossy().to_string()),
+    })
+}
+
+/// Notes in any WAV file (the MCP notes tool and `--notes`). Writes a MIDI file only to `out`.
+pub(crate) fn notes_for(wav: &Path, out: Option<PathBuf>) -> Result<serde_json::Value, String> {
+    let (x, sr) = read_wav_mono(&wav.to_string_lossy())?;
+    let m = pitch::analyze(&resample(x, sr), OUT_RATE);
+    let mut midi = out;
+    if let Some(p) = &midi {
+        if m.notes.is_empty() { midi = None; } else { std::fs::write(p, pitch::midi_bytes(&m)).map_err(|e| e.to_string())?; }
+    } else {
+        midi = Some(wav.with_extension("mid")).filter(|p| p.exists());
+    }
+    let mut v = melody_json(&m, midi.as_deref());
+    v["ok"] = true.into();
+    v["path"] = wav.to_string_lossy().to_string().into();
+    Ok(v)
+}
+
+/// Cleans up, writes the WAV(s) and MIDI, prunes old files, sets the clipboard.
+fn finish(st: &Settings, raw: Vec<f32>) -> Result<Take, String> {
     // a double-tap of the hotkey records nothing useful: don't litter the folder or the clipboard
     if raw.len() < OUT_RATE as usize / 4 { return Err("Too short (under a quarter second)".into()); }
     // names have one-second resolution: never overwrite a take from the same second
@@ -314,19 +379,26 @@ fn finish(st: &Settings, raw: Vec<f32>) -> Result<(PathBuf, dsp::Report), String
     };
     let path = st.dir.join(&name);
     write_wav(&path, &clean)?;
+    let melody = if st.midi { pitch::analyze(&clean, OUT_RATE) } else { pitch::Melody::default() };
+    let midi = if melody.notes.is_empty() {
+        None
+    } else {
+        let mp = path.with_extension("mid");
+        std::fs::write(&mp, pitch::midi_bytes(&melody)).ok().map(|_| mp)
+    };
     store::prune(&st.dir, st.keep);
-    store::update_index(&st.dir, &format!("{} | {:.1}s | {}", name, report.secs, report.text()));
+    store::update_index(&st.dir, &format!("{} | {:.1}s | {} | {}", name, report.secs, report.text(), melody.names()));
     set_clipboard_file(&path)?;
-    Ok((path, report))
+    Ok(Take { path, report, melody, midi })
 }
 
 // ---------- app ----------
 enum UserEvent {
-    Hotkey,
+    Hotkey(bool), // true = pressed, false = released
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     Cmd(serde_json::Value, std::sync::mpsc::Sender<serde_json::Value>),
-    Saved(Result<(PathBuf, dsp::Report), String>, bool, bool),
+    Saved(Result<Take, String>, bool, bool),
 }
 
 enum Status {
@@ -403,7 +475,15 @@ struct App {
     mouse: (f32, f32),
     left_down: bool,
     press: Option<(ui::Hit, (f32, f32))>,
+    /// When the hotkey went down, and whether that press started the take (hold-to-talk)
+    key_down: Option<(Instant, bool)>,
+    /// Items of the open settings menu: (id, mic name; empty = Windows default), and the startup switch
+    mic_ids: Vec<(MenuId, String)>,
+    startup_id: Option<MenuId>,
 }
+
+/// Holding the hotkey longer than this records only while held; a quick tap toggles.
+const HOLD_SECS: f32 = 0.45;
 
 /// Recording variant of an icon: a red dot with a white ring in the lower-right corner.
 fn with_badge(rgba: &[u8], n: u32) -> Vec<u8> {
@@ -514,6 +594,9 @@ impl App {
             mouse: (0.0, 0.0),
             left_down: false,
             press: None,
+            key_down: None,
+            mic_ids: Vec::new(),
+            startup_id: None,
             cfg,
         }
     }
@@ -543,11 +626,90 @@ impl App {
         }
     }
 
+    /// Hotkey down: same as a tap. Remember whether this press started a take.
+    fn key_pressed(&mut self) {
+        if self.key_down.is_some() { return; } // auto-repeat
+        let was = self.rec.is_some();
+        self.toggle();
+        self.key_down = Some((Instant::now(), !was && self.rec.is_some()));
+    }
+
+    /// Hotkey up: after a long press that started the take, stop (hold-to-talk).
+    fn key_released(&mut self) {
+        if let Some((t, started)) = self.key_down.take() {
+            if started && self.rec.is_some() && t.elapsed().as_secs_f32() >= HOLD_SECS { self.stop(); }
+        }
+    }
+
+    fn mic_label(&self) -> String {
+        if self.cfg.mic.is_empty() { "Mic: default".into() } else { format!("Mic: {}", self.cfg.mic) }
+    }
+
+    /// The small settings menu under the mic button: pick a microphone, start with Windows.
+    fn settings_menu(&mut self) {
+        use tray_icon::menu::{CheckMenuItem, ContextMenu};
+        let Some(w) = &self.window else { return };
+        let Ok(hwnd) = surface::hwnd(w) else { return };
+        let menu = Menu::new();
+        self.mic_ids.clear();
+        let mut names = vec![String::new()];
+        names.extend(prefs::input_devices());
+        let mut seen_current = self.cfg.mic.is_empty();
+        for n in &names {
+            let label = if n.is_empty() { "Windows default microphone".to_string() } else { n.clone() };
+            let on = *n == self.cfg.mic;
+            seen_current |= on;
+            let item = CheckMenuItem::new(label, true, on, None);
+            let _ = menu.append(&item);
+            self.mic_ids.push((item.id().clone(), n.clone()));
+        }
+        if !seen_current {
+            let item = CheckMenuItem::new(format!("{} (not connected)", self.cfg.mic), false, true, None);
+            let _ = menu.append(&item);
+        }
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let startup = CheckMenuItem::new("Start with Windows", true, prefs::startup_enabled(), None);
+        let _ = menu.append(&startup);
+        self.startup_id = Some(startup.id().clone());
+        let b = ui::MIC_BTN;
+        let s = w.scale_factor();
+        let pos = winit::dpi::PhysicalPosition::new((b.0 as f64 * s) as i32, ((b.1 + b.3) as f64 * s) as i32);
+        unsafe { menu.show_context_menu_for_hwnd(hwnd.0 as isize, Some(tray_icon::dpi::Position::Physical(tray_icon::dpi::PhysicalPosition::new(pos.x, pos.y)))); }
+    }
+
+    /// Handles a click in the settings menu; true if the id was one of its items.
+    fn settings_pick(&mut self, id: &MenuId) -> bool {
+        if let Some((_, name)) = self.mic_ids.iter().find(|(i, _)| i == id).cloned() {
+            self.cfg.mic = name.clone();
+            prefs::save("mic", &prefs::quote(&name));
+            self.status = Status::Done {
+                title: "Microphone set".into(),
+                detail: if name.is_empty() { "Using the Windows default".into() } else { format!("Next take uses {name}") },
+                warn: false,
+            };
+            self.redraw();
+            return true;
+        }
+        if self.startup_id.as_ref() == Some(id) {
+            let on = !prefs::startup_enabled();
+            let r = prefs::set_startup(on);
+            let (title, detail, warn) = match r {
+                Ok(()) if on => ("Starts with Windows", "Scribble opens in the tray when you sign in".to_string(), false),
+                Ok(()) => ("Won't start with Windows", "Removed from startup".to_string(), false),
+                Err(e) => ("Startup not changed", e, true),
+            };
+            self.status = Status::Done { title: title.into(), detail, warn };
+            self.redraw();
+            return true;
+        }
+        false
+    }
+
     fn start(&mut self, auto: Option<Auto>) {
         log("start");
         beep(880, 80); // before the stream opens so the mic doesn't hear it
         LEVEL.store(0, Ordering::Relaxed);
-        match start_rec() {
+        match start_rec(&self.cfg.mic) {
             Ok(rec) => {
                 self.rec = Some(rec);
                 self.auto = auto;
@@ -607,11 +769,11 @@ impl App {
         for tx in self.pending.drain(..) { let _ = tx.send(v.clone()); }
     }
 
-    fn saved(&mut self, el: &ActiveEventLoop, r: Result<(PathBuf, dsp::Report), String>, pasted: bool, heard: bool) {
+    fn saved(&mut self, el: &ActiveEventLoop, r: Result<Take, String>, pasted: bool, heard: bool) {
         use serde_json::json;
         self.saving = false;
         let result = match r {
-            Ok((p, report)) => {
+            Ok(Take { path: p, report, melody, midi }) => {
                 log(&format!("saved {} | {}", p.display(), report.text()));
                 self.status = Status::Done {
                     title: report.title().into(),
@@ -619,7 +781,7 @@ impl App {
                     warn: !report.is_ok(),
                 };
                 if report.is_ok() { beep_async(660, 80, 1); } else { beep_async(220, 90, 3); }
-                json!({
+                let mut v = json!({
                     "ok": true,
                     "path": p.to_string_lossy(),
                     "name": p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -631,7 +793,9 @@ impl App {
                     "clipboard": true,
                     "pasted": pasted,
                     "heard_voice": heard,
-                })
+                });
+                if let (Some(o), serde_json::Value::Object(m)) = (v.as_object_mut(), melody_json(&melody, midi.as_deref())) { o.extend(m); }
+                v
             }
             Err(e) => {
                 log(&format!("save failed: {e}"));
@@ -688,7 +852,16 @@ impl App {
             .take(ui::ROWS_VIS)
             .map(|e| ui::Row {
                 title: list::when(e.stamp, today),
-                sub: if e.verdict.is_empty() { list::dur(e.secs) } else { format!("{}  ·  {}", list::dur(e.secs), short_verdict(&e.verdict)) },
+                sub: {
+                    let mut s = list::dur(e.secs);
+                    if !e.verdict.is_empty() { s += &format!("  ·  {}", short_verdict(&e.verdict)); }
+                    match e.notes.split_whitespace().count() {
+                        0 => {}
+                        1 => s += "  ·  1 note",
+                        n => s += &format!("  ·  {n} notes"),
+                    }
+                    s
+                },
                 good: e.good,
             })
             .collect()
@@ -705,12 +878,20 @@ impl App {
         let playing_row = self.playing.as_ref().and_then(|(n, _)| {
             self.entries.iter().skip(self.scroll).take(ui::ROWS_VIS).position(|e| &e.name == n)
         });
+        let mic = self.mic_label();
         let Some(pm) = self.pm.as_mut() else { return };
         let recording = self.rec.is_some();
         let secs = self.rec.as_ref().map(|r| r.started.elapsed().as_secs()).unwrap_or(0);
         let rec_title = format!("Recording  {}:{:02}", secs / 60, secs % 60);
-        let stop_hint = if self.auto.is_some() { "Stops when you go quiet".to_string() } else { format!("{} or click to stop", self.cfg.hotkey) };
-        let idle_hint = if self.hotkey_ok { format!("Press {} anywhere", self.cfg.hotkey) } else { "Hotkey busy: use the button".to_string() };
+        let held = self.key_down.map(|(t, started)| started && t.elapsed().as_secs_f32() >= HOLD_SECS).unwrap_or(false);
+        let stop_hint = if held {
+            "Let go of the keys to stop".to_string()
+        } else if self.auto.is_some() {
+            "Stops when you go quiet".to_string()
+        } else {
+            format!("{} or click to stop", self.cfg.hotkey)
+        };
+        let idle_hint = if self.hotkey_ok { format!("Tap or hold {} anywhere", self.cfg.hotkey) } else { "Hotkey busy: use the button".to_string() };
         let (title, detail, warn): (&str, &str, bool) = if recording {
             (&rec_title, &stop_hint, false)
         } else {
@@ -730,6 +911,7 @@ impl App {
             hover: self.hover,
             meter_hint: if recording { "Aim for the middle, avoid the red end" } else { "Level meter (live while recording)" },
             auto_stop: self.auto_ui,
+            mic: &mic,
             rows: &rows,
             total: self.entries.len(),
             scroll: self.scroll,
@@ -833,6 +1015,8 @@ impl App {
                     "seconds": (e.secs * 10.0).round() / 10.0,
                     "recorded": format!("{:04}-{:02}-{:02} {:02}:{:02}", e.stamp.0, e.stamp.1, e.stamp.2, e.stamp.3, e.stamp.4),
                     "verdict": e.verdict,
+                    "notes": e.notes,
+                    "midi": Some(e.path.with_extension("mid")).filter(|p| p.exists()).map(|p| p.to_string_lossy().to_string()),
                 })).collect();
                 let _ = tx.send(json!({"ok": true, "scribbles": items, "output_dir": self.cfg.output_dir.to_string_lossy()}));
                 self.redraw();
@@ -879,7 +1063,8 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
-            UserEvent::Hotkey => self.toggle(),
+            UserEvent::Hotkey(true) => self.key_pressed(),
+            UserEvent::Hotkey(false) => self.key_released(),
             UserEvent::Cmd(req, tx) => self.command(req, tx),
             UserEvent::Saved(r, pasted, heard) => self.saved(el, r, pasted, heard),
             UserEvent::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) => self.show(),
@@ -890,6 +1075,9 @@ impl ApplicationHandler<UserEvent> for App {
                     else if e.id == ids[1] { self.show(); }
                     else if e.id == ids[2] { self.open_folder(); }
                     else if e.id == ids[3] { self.quit(el); }
+                    else { self.settings_pick(&e.id); }
+                } else {
+                    self.settings_pick(&e.id);
                 }
             }
         }
@@ -930,11 +1118,18 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: WMouse::Left, .. } => {
                 self.left_down = true;
+                // hit-test here too: after a popup menu closes there is no hover until the mouse moves
+                self.hover = ui::hit_test(self.mouse.0, self.mouse.1);
                 match self.hover {
                     Some(ui::Hit::Record) => self.toggle(),
                     Some(ui::Hit::Folder) => self.open_folder(),
                     Some(ui::Hit::Quit) => self.quit(el),
-                    Some(ui::Hit::Auto) => { self.auto_ui = !self.auto_ui; self.redraw(); }
+                    Some(ui::Hit::Auto) => {
+                        self.auto_ui = !self.auto_ui;
+                        prefs::save("auto_stop", if self.auto_ui { "true" } else { "false" });
+                        self.redraw();
+                    }
+                    Some(ui::Hit::Mic) => self.press = Some((ui::Hit::Mic, self.mouse)),
                     Some(h @ (ui::Hit::Row(_) | ui::Hit::Play(_))) => self.press = Some((h, self.mouse)),
                     None => {}
                 }
@@ -946,6 +1141,7 @@ impl ApplicationHandler<UserEvent> for App {
                         match h {
                             ui::Hit::Row(i) => self.copy_entry(i),
                             ui::Hit::Play(i) => self.toggle_play(i),
+                            ui::Hit::Mic => self.settings_menu(),
                             _ => {}
                         }
                         self.redraw();
@@ -988,8 +1184,51 @@ fn main() {
         ctl::run_mcp();
         return;
     }
-    if flag("--test").is_some() || flag("--process").is_some() || flag("--call").is_some() {
+    if flag("--test").is_some() || flag("--process").is_some() || flag("--call").is_some() || flag("--notes").is_some() {
         unsafe { let _ = AttachConsole(ATTACH_PARENT_PROCESS); }
+    }
+    // scribble.exe --preview out.png [dark|light] [recording]: draw the window offscreen, for docs and checks
+    if let Some(i) = flag("--preview") {
+        let Some(out) = args.get(i + 1) else { return };
+        let dark = args.iter().any(|a| a == "dark");
+        let recording = args.iter().any(|a| a == "recording");
+        let pal = theme::palette(dark);
+        let scale = 1.5;
+        let (w, h) = ((ui::W * scale) as u32, (ui::H * scale) as u32);
+        let mut pm = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+        let rows: Vec<ui::Row> = [("hum_20261129_182422.wav", "6.2s · Good · 9 notes", true), ("hum_20261129_182352.wav", "4.8s · Good · 6 notes", true), ("hum_20261129_181907.wav", "3.1s · A bit noisy · 4 notes", false)]
+            .iter().map(|(t, s, g)| ui::Row { title: t.to_string(), sub: s.to_string(), good: Some(*g) }).collect();
+        let view = ui::View {
+            recording,
+            title: if recording { "Recording  0:04" } else { "Good take" },
+            detail: if recording { "Tap Ctrl+Alt+S again to stop" } else { "Copied to clipboard · 9 notes" },
+            warn: false,
+            level: if recording { 0.55 } else { 0.0 },
+            hold: if recording { 0.62 } else { 0.0 },
+            hover: None,
+            meter_hint: if recording { "Aim for the middle, avoid the red end" } else { "Level meter (live while recording)" },
+            auto_stop: false,
+            mic: "Mic: default",
+            rows: &rows,
+            total: rows.len(),
+            scroll: 0,
+            playing: None,
+        };
+        ui::draw(&mut pm, scale, &ui::load_font(), &mut ui::Glyphs::default(), &pal, &view);
+        let mut bg = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+        bg.fill(if dark { tiny_skia::Color::from_rgba8(32, 32, 32, 255) } else { tiny_skia::Color::from_rgba8(228, 228, 228, 255) });
+        bg.draw_pixmap(0, 0, pm.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+        if let Err(e) = bg.save_png(out) { eprintln!("{e}"); }
+        return;
+    }
+    // scribble.exe --notes in.wav [out.mid]: find the notes in any WAV
+    if let Some(i) = flag("--notes") {
+        let Some(inp) = args.get(i + 1) else { return };
+        match notes_for(Path::new(inp), args.get(i + 2).map(PathBuf::from)) {
+            Ok(v) => println!("{v}"),
+            Err(e) => println!("error: {e}"),
+        }
+        return;
     }
     // scribble.exe --call '{"cmd":"status"}': talk to the running Scribble from a shell
     if let Some(i) = flag("--call") {
@@ -1014,16 +1253,17 @@ fn main() {
         return;
     }
     let cfg = load_config();
+    prefs::refresh_startup();
     // headless path: scribble --test 3
     if let Some(i) = flag("--test") {
         let secs: u64 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(3);
-        match start_rec() {
+        match start_rec(&cfg.mic) {
             Ok(rec) => {
                 std::thread::sleep(Duration::from_secs(secs));
                 drop(rec.stream);
                 let raw = resample(std::mem::take(&mut *rec.buf.lock().unwrap()), rec.rate);
                 match finish(&settings(&cfg), raw) {
-                    Ok((p, r)) => print_out(&format!("OK {} | {}", p.display(), r.text())),
+                    Ok(t) => print_out(&format!("OK {} | {} | {}", t.path.display(), t.report.text(), t.melody.text())),
                     Err(e) => print_out(&format!("FAIL {e}")),
                 }
             }
@@ -1055,7 +1295,7 @@ fn main() {
     if !hotkey_ok { log(&format!("hotkey '{}' unavailable (bad value or used by another program)", cfg.hotkey)); }
     let p = proxy.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-        if e.state == HotKeyState::Pressed { let _ = p.send_event(UserEvent::Hotkey); }
+        let _ = p.send_event(UserEvent::Hotkey(e.state == HotKeyState::Pressed));
     }));
     let p = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |e| { let _ = p.send_event(UserEvent::Tray(e)); }));

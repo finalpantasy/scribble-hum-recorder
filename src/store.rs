@@ -37,16 +37,22 @@ pub fn prune(dir: &Path, keep: Keep) {
         Keep::Forever => {}
         Keep::Count(n) => {
             let extra = files.len().saturating_sub(n);
-            for e in files.iter().take(extra) { let _ = fs::remove_file(e.path()); }
+            for e in files.iter().take(extra) { remove(&e.path()); }
         }
         Keep::Days(d) => {
             let cutoff = SystemTime::now() - Duration::from_secs(d * 86_400);
             for e in &files {
                 let old = e.metadata().and_then(|m| m.modified()).map(|t| t < cutoff).unwrap_or(false);
-                if old { let _ = fs::remove_file(e.path()); }
+                if old { remove(&e.path()); }
             }
         }
     }
+}
+
+/// A take and the MIDI file made from it go together.
+fn remove(wav: &Path) {
+    let _ = fs::remove_file(wav);
+    let _ = fs::remove_file(wav.with_extension("mid"));
 }
 
 /// Appends one line to scribbles.txt and drops lines whose file no longer exists.

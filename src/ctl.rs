@@ -133,6 +133,14 @@ fn tools() -> Value {
             "name": "scribble_list",
             "description": "List recent Scribbles, newest first, with file paths, lengths and verdicts.",
             "inputSchema": { "type": "object", "properties": { "count": { "type": "integer", "description": "How many to return. Default 10." } } }
+        },
+        {
+            "name": "scribble_notes",
+            "description": "Find the notes the user hummed or sang in a WAV file: note names (C4 = middle C), start times and lengths, plus a tempo guess. With no path it reads the latest Scribble. Every new Scribble already gets this analysis and a .mid file saved beside the WAV; use this for older takes or other WAV files.",
+            "inputSchema": { "type": "object", "properties": {
+                "path": { "type": "string", "description": "WAV file to analyze. Default: the latest Scribble." },
+                "midi_out": { "type": "string", "description": "Also write a MIDI file to this path." }
+            } }
         }
     ])
 }
@@ -140,6 +148,19 @@ fn tools() -> Value {
 fn render(v: &Value) -> String {
     if v["ok"].as_bool() != Some(true) {
         return format!("Error: {}", v["error"].as_str().unwrap_or("unknown error"));
+    }
+    // notes found in a take: "Melody (about 96 bpm): E4:0.42 G4:0.40 ...  MIDI: path"
+    let melody = || {
+        let notes = v["melody"].as_str().unwrap_or("");
+        if notes.is_empty() { return " No clear notes were found (speech, or too breathy to pitch).".to_string(); }
+        let n = v["notes"].as_array().map(|a| a.len()).unwrap_or(0);
+        let tempo = v["bpm"].as_f64().map(|b| format!(", about {b:.0} bpm")).unwrap_or_default();
+        let mut s = format!(" Melody ({n} notes{tempo}; note:seconds): {notes}.");
+        if let Some(m) = v["midi"].as_str() { s.push_str(&format!(" MIDI: {m}")); }
+        s
+    };
+    if let (Some(p), true) = (v["path"].as_str(), v["seconds"].is_null()) {
+        return format!("{p}:{}", melody());
     }
     if let Some(p) = v["path"].as_str() {
         let mut s = format!(
@@ -151,6 +172,7 @@ fn render(v: &Value) -> String {
         if v["clipboard"].as_bool() == Some(true) { s.push_str(" The file is on the clipboard."); }
         if v["pasted"].as_bool() == Some(true) { s.push_str(" Pasted into the focused window."); }
         if v["heard_voice"].as_bool() == Some(false) { s.push_str(" No voice was detected before the wait ran out."); }
+        if v.get("melody").is_some() { s.push_str(&melody()); }
         return s;
     }
     serde_json::to_string_pretty(v).unwrap_or_default()
@@ -185,6 +207,20 @@ fn handle(req: &Value) -> Option<Value> {
                 "scribble_stop" => json!({"cmd": "stop"}),
                 "scribble_status" => json!({"cmd": "status"}),
                 "scribble_list" => json!({"cmd": "list", "count": a["count"].as_u64().unwrap_or(10)}),
+                "scribble_notes" => {
+                    // analyzed here, in the MCP process; only the "latest" lookup needs the app
+                    let path = match a["path"].as_str() {
+                        Some(p) => Ok(p.to_string()),
+                        None => call(&json!({"cmd": "list", "count": 1})).and_then(|r| {
+                            r["scribbles"][0]["path"].as_str().map(String::from).ok_or_else(|| "no Scribbles yet".to_string())
+                        }),
+                    };
+                    let reply = path
+                        .and_then(|p| crate::notes_for(std::path::Path::new(&p), a["midi_out"].as_str().map(std::path::PathBuf::from)))
+                        .unwrap_or_else(|e| json!({"ok": false, "error": e}));
+                    let is_err = reply["ok"].as_bool() != Some(true);
+                    return ok(json!({ "content": [{"type": "text", "text": render(&reply)}], "isError": is_err }));
+                }
                 _ => return id.as_ref().map(|id| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": format!("unknown tool {name}")}})),
             };
             let reply = call(&cmd).unwrap_or_else(|e| json!({"ok": false, "error": e}));

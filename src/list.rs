@@ -9,6 +9,7 @@ pub struct Entry {
     pub secs: f32,
     pub good: Option<bool>,
     pub verdict: String,
+    pub notes: String, // "E4 G4 A4" when the take had a melody
     pub stamp: (u16, u8, u8, u8, u8), // year, month, day, hour, minute
 }
 
@@ -25,13 +26,14 @@ fn parse_stamp(name: &str) -> Option<(u16, u8, u8, u8, u8)> {
 /// Newest first (file names sort by time).
 pub fn load(dir: &Path) -> Vec<Entry> {
     let idx = std::fs::read_to_string(dir.join("scribbles.txt")).unwrap_or_default();
-    let meta: Vec<(&str, f32, &str)> = idx
+    // name | 4.2s | verdict | notes (the notes field is new in 0.4 and may be missing)
+    let meta: Vec<(&str, f32, &str, &str)> = idx
         .lines()
         .filter_map(|l| {
-            let mut p = l.splitn(3, " | ");
+            let mut p = l.splitn(4, " | ");
             let name = p.next()?;
             let secs = p.next()?.trim_end_matches('s').trim().parse::<f32>().ok()?;
-            Some((name, secs, p.next().unwrap_or("")))
+            Some((name, secs, p.next().unwrap_or(""), p.next().unwrap_or("")))
         })
         .collect();
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -48,7 +50,8 @@ pub fn load(dir: &Path) -> Vec<Entry> {
             });
             let verdict = m.map(|m| m.2.to_string()).unwrap_or_default();
             let good = if verdict.is_empty() { None } else { Some(verdict.starts_with("Good")) };
-            Some(Entry { path: e.path(), name, secs, good, verdict, stamp })
+            let notes = m.map(|m| m.3.trim().to_string()).unwrap_or_default();
+            Some(Entry { path: e.path(), name, secs, good, verdict, notes, stamp })
         })
         .collect();
     out.sort_by(|a, b| b.name.cmp(&a.name));

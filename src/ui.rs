@@ -21,6 +21,7 @@ pub enum Hit {
     Folder,
     Quit,
     Auto,
+    Mic,
     Row(usize),  // visible row 0..ROWS_VIS
     Play(usize), // visible row
 }
@@ -30,6 +31,7 @@ pub const REC_HIT_R: f32 = 40.0;
 pub const FOLDER_BTN: (f32, f32, f32, f32) = (14.0, 160.0, 100.0, 28.0);
 pub const AUTO_ROW: (f32, f32, f32, f32) = (14.0, 122.0, 292.0, 26.0);
 pub const QUIT_BTN: (f32, f32, f32, f32) = (246.0, 160.0, 60.0, 28.0);
+pub const MIC_BTN: (f32, f32, f32, f32) = (120.0, 160.0, 120.0, 28.0);
 
 pub fn hit_test(x: f32, y: f32) -> Option<Hit> {
     let (dx, dy) = (x - REC_CENTER.0, y - REC_CENTER.1);
@@ -37,6 +39,7 @@ pub fn hit_test(x: f32, y: f32) -> Option<Hit> {
     let inside = |r: (f32, f32, f32, f32)| x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3;
     if inside(FOLDER_BTN) { return Some(Hit::Folder); }
     if inside(QUIT_BTN) { return Some(Hit::Quit); }
+    if inside(MIC_BTN) { return Some(Hit::Mic); }
     if inside(AUTO_ROW) { return Some(Hit::Auto); }
     if x >= LW + 6.0 && x <= W - 6.0 && y >= ROW_Y0 {
         let i = ((y - ROW_Y0) / ROW_H) as usize;
@@ -65,6 +68,7 @@ pub struct View<'a> {
     pub hover: Option<Hit>,
     pub meter_hint: &'a str,
     pub auto_stop: bool,
+    pub mic: &'a str,
     pub rows: &'a [Row],
     pub total: usize,
     pub scroll: usize,
@@ -171,6 +175,14 @@ impl Canvas<'_> {
         let w = self.text_width(label, 12.0);
         self.text(label, r.0 + (r.2 - w) / 2.0, r.1 + 6.0, 12.0, pal.text, 255, r.2);
     }
+
+    /// Left-aligned, smaller text that truncates (long device names).
+    fn small_button(&mut self, r: (f32, f32, f32, f32), label: &str, pal: &Palette, hover: bool) {
+        let bg = if hover { color(pal.raised, 235) } else { color(pal.raised, 150) };
+        self.rrect(r.0, r.1, r.2, r.3, 6.0, bg);
+        let w = self.text_width(label, 11.0).min(r.2 - 16.0);
+        self.text(label, r.0 + (r.2 - w) / 2.0, r.1 + 7.0, 11.0, pal.text, 255, r.2 - 16.0);
+    }
 }
 
 pub fn draw(pm: &mut Pixmap, scale: f32, font: &Font, g: &mut Glyphs, pal: &Palette, v: &View) {
@@ -224,6 +236,7 @@ pub fn draw(pm: &mut Pixmap, scale: f32, font: &Font, g: &mut Glyphs, pal: &Pale
     // bottom row
     c.button(FOLDER_BTN, "Open folder", pal, v.hover == Some(Hit::Folder));
     c.button(QUIT_BTN, "Quit", pal, v.hover == Some(Hit::Quit));
+    c.small_button(MIC_BTN, v.mic, pal, v.hover == Some(Hit::Mic));
     draw_list(&mut c, pal, v);
 }
 

@@ -1,4 +1,4 @@
-//! Graphite + teal palette (same family as Snipping Tool UL), dark or light.
+//! Warm graphite + ember palette (matches the orange-to-raspberry logo), dark or light.
 
 pub type Rgb = (u8, u8, u8);
 
@@ -23,14 +23,14 @@ pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
             dark,
-            base: (20, 32, 37),
-            raised: (40, 60, 67),
-            border: (74, 99, 107),
-            text: (242, 245, 250),
-            faint: (169, 181, 199),
-            accent: (0, 124, 145),
-            accent_alt: (83, 200, 214),
-            on_accent: (249, 251, 248),
+            base: (34, 27, 30),
+            raised: (60, 47, 52),
+            border: (102, 82, 88),
+            text: (248, 243, 241),
+            faint: (196, 178, 178),
+            accent: (196, 72, 38),
+            accent_alt: (255, 156, 96),
+            on_accent: (255, 250, 247),
             warm: (0xf0, 0xc6, 0x74),
             red: (0xff, 0x6e, 0x7a),
             tint: 180,
@@ -38,14 +38,14 @@ pub fn palette(dark: bool) -> Palette {
     } else {
         Palette {
             dark,
-            base: (245, 249, 248),
-            raised: (220, 233, 232),
-            border: (148, 178, 180),
-            text: (28, 37, 53),
-            faint: (88, 102, 124),
-            accent: (0, 124, 145),
-            accent_alt: (0, 106, 124),
-            on_accent: (0xf9, 0xfb, 0xf8),
+            base: (251, 246, 243),
+            raised: (242, 228, 222),
+            border: (204, 176, 166),
+            text: (44, 30, 32),
+            faint: (112, 92, 94),
+            accent: (190, 66, 32),
+            accent_alt: (166, 54, 22),
+            on_accent: (255, 250, 247),
             warm: (0xa4, 0x66, 0x00),
             red: (0xc8, 0x32, 0x4c),
             tint: 210,

@@ -62,7 +62,7 @@ impl Surface {
     }
 }
 
-fn hwnd(w: &Window) -> Result<windows::Win32::Foundation::HWND, String> {
+pub(crate) fn hwnd(w: &Window) -> Result<windows::Win32::Foundation::HWND, String> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match w.window_handle().map_err(|e| e.to_string())?.as_raw() {
         RawWindowHandle::Win32(h) => Ok(windows::Win32::Foundation::HWND(h.hwnd.get() as _)),

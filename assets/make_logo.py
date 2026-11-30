@@ -1,91 +1,120 @@
-﻿"""Generates the Scribble logo: a faceted bird whose wings are scissor blades.
-Each blade's hole holds a smaller copy of the whole bird (a fractal). Run: python make_logo.py
-Writes scribble-logo.png/.svg, scribble.ico and the raw RGBA window/tray icons."""
+﻿"""Generates the Scribble logo: a hummed sound wave, drawn as one pen line, that ends in a
+music note. It says what the app does: you hum, it writes the notes down.
+Run: python make_logo.py. Writes scribble-logo.png/.svg, scribble.ico and the raw RGBA
+window/tray icons."""
 import math, os
 from PIL import Image, ImageDraw
 
 S = 1024
+TOP, BOTTOM = (255, 138, 61), (226, 46, 102)  # warm orange to raspberry
+INK = (255, 255, 255)
+RADIUS = 230
+STROKE = 74
 
-def rot(p, a):
-    c, s = math.cos(a), math.sin(a)
-    return (p[0] * c - p[1] * s, p[0] * s + p[1] * c)
+def wave():
+    """Pen path: a wave that starts small, grows louder, then dips into the note head."""
+    pts = []
+    x0, x1, y = 175.0, 555.0, 560.0
+    n = 400
+    for i in range(n + 1):
+        t = i / n
+        amp = 30 + 120 * t
+        x = x0 + (x1 - x0) * t
+        pts.append((x, y - amp * math.sin(t * 2.25 * 2 * math.pi)))
+    # ease from the last crest down into the left side of the note head
+    ex, ey = pts[-1]
+    hx, hy = 625.0, 715.0
+    for i in range(1, 41):
+        t = i / 40
+        pts.append((ex + (hx - ex) * t, ey + (hy - ey) * (t * t * (3 - 2 * t))))
+    return pts
 
-def ring(d, n, length=1.0, half=0.28, base=0.0, hole=0.58):
-    """Blade as a rhombus ring along unit direction d. Returns (outer, inner) vertex lists."""
-    def pt(t, w): return (d[0] * t + n[0] * w, d[1] * t + n[1] * w)
-    outer = [pt(base, 0), pt(length * 0.5, half), pt(length, 0), pt(length * 0.5, -half)]
-    cx = pt(length * 0.55, 0)
-    inner = [(cx[0] + (o[0] - cx[0]) * hole, cx[1] + (o[1] - cx[1]) * hole) for o in outer]
-    # base vertex of the hole sits a little off the pivot so the ring keeps a body
-    return outer, inner, cx
+HEAD = (690.0, 725.0, 108.0, 76.0, -0.42)  # center x, y, half width, half height, tilt
+STEM_X = 690.0 + 108.0 * math.cos(-0.42) - 14
+STEM = [(STEM_X, 690.0), (STEM_X, 270.0)]
 
-def teal(f, depth):
-    """f in 0..1 brightness; deeper copies glow lighter."""
-    lo, hi = (7, 84, 104), (150, 238, 244)
-    f = max(0.0, min(1.0, f + 0.06 * depth))
-    return tuple(int(lo[i] + (hi[i] - lo[i]) * f) for i in range(3))
+def flag():
+    pts = []
+    for i in range(41):
+        t = i / 40
+        # S-shaped flag: out to the right, then curling back down
+        x = STEM_X + 95 * math.sin(t * math.pi * 0.85)
+        y = 270.0 + 250 * t - 30 * math.sin(t * math.pi)
+        pts.append((x, y))
+    return pts
 
-def bird(polys, ox, oy, scale, ang, depth, max_depth):
-    """Appends (points, rgb) faces for one bird to polys; recurses into the blade holes."""
-    T = lambda p: (ox + rot((p[0] * scale, p[1] * scale), ang)[0], oy + rot((p[0] * scale, p[1] * scale), ang)[1])
-    faces = []  # local-coordinate faces (points, brightness)
-    holes = []
-    for sgn in (-1, 1):
-        a = math.radians(-90 + sgn * 38)
-        d = (math.cos(a), math.sin(a)); n = (-d[1], d[0])
-        outer, inner, cx = ring(d, n)
-        for i in range(4):
-            j = (i + 1) % 4
-            quad = [outer[i], outer[j], inner[j], inner[i]]
-            mid = ((outer[i][0] + outer[j][0]) / 2, (outer[i][1] + outer[j][1]) / 2)
-            f = 0.5 + 0.5 * (mid[0] * -0.55 + mid[1] * -0.65) + (0.12 if i % 2 else -0.08)
-            faces.append((quad, f))
-        holes.append((cx, a))
-    # body: kite from the pivot down to the tail, split into two shaded halves
-    tail = (0.0, 0.62)
-    faces.append(([(0, 0), (-0.13, 0.16), tail], 0.30))
-    faces.append(([(0, 0), tail, (0.13, 0.16)], 0.62))
-    # head and beak
-    faces.append(([(0, 0), (-0.09, -0.2), (0.0, -0.46)], 0.78))
-    faces.append(([(0, 0), (0.0, -0.46), (0.09, -0.2)], 0.50))
-    faces.append(([(0.0, -0.46), (0.16, -0.38), (0.02, -0.34)], 0.92))
-    for pts, f in faces:
-        polys.append(([T(p) for p in pts], teal(f, depth)))
-    if depth < max_depth:
-        for (cx, a) in holes:
-            c = T(cx)
-            # child stands along the blade direction, so its own "up" follows the wing
-            child_ang = ang + (a + math.pi / 2)
-            bird(polys, c[0], c[1], scale * 0.30, child_ang, depth + 1, max_depth)
+def ellipse(cx, cy, a, b, tilt, n=72):
+    c, s = math.cos(tilt), math.sin(tilt)
+    return [(cx + a * math.cos(u) * c - b * math.sin(u) * s, cy + a * math.cos(u) * s + b * math.sin(u) * c)
+            for u in (2 * math.pi * k / n for k in range(n))]
 
-def mark(max_depth):
-    polys = []
-    scale = 600
-    bird(polys, 512, 575, scale, 0.0, 0, max_depth)
-    return polys
+def stroke(d, pts, w, col, k):
+    """Thick pen line with round ends and joins."""
+    r = w * k / 2
+    p = [(x * k, y * k) for x, y in pts]
+    # stamp discs every ~quarter radius: no seams at the joins
+    for (x0, y0), (x1, y1) in zip(p, p[1:]):
+        n = max(1, int(math.hypot(x1 - x0, y1 - y0) / (r * 0.25)))
+        for i in range(n + 1):
+            x, y = x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n
+            d.ellipse((x - r, y - r, x + r, y + r), fill=col)
 
-def render(size, max_depth=3):
-    k = 4 if size >= 256 else 8
-    big = size * k
-    img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+def tile(big):
+    """Rounded square with a top-to-bottom gradient."""
+    grad = Image.new("RGBA", (1, big))
+    for y in range(big):
+        f = y / (big - 1)
+        grad.putpixel((0, y), tuple(int(TOP[i] + (BOTTOM[i] - TOP[i]) * f) for i in range(3)) + (255,))
+    grad = grad.resize((big, big))
+    mask = Image.new("L", (big, big), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, big - 1, big - 1), radius=RADIUS * big / S, fill=255)
+    out = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    out.paste(grad, (0, 0), mask)
+    return out
+
+def render(size, bold=1.0):
+    k = (4 if size >= 256 else 16) * size / S
+    big = int(S * k)
+    img = tile(big)
     d = ImageDraw.Draw(img)
-    for pts, col in mark(max_depth):
-        d.polygon([(x * big / S, y * big / S) for x, y in pts], fill=col + (255,))
+    w = STROKE * bold
+    stroke(d, wave(), w, INK, k)
+    stroke(d, STEM, w * 0.8, INK, k)
+    stroke(d, flag(), w * 0.8, INK, k)
+    d.polygon([(x * k, y * k) for x, y in ellipse(*HEAD)], fill=INK)
     return img.resize((size, size), Image.LANCZOS)
+
+def svg():
+    def path(pts): return "M" + " L".join("%.1f %.1f" % p for p in pts)
+    lines = [(wave(), STROKE), (STEM, STROKE * 0.8), (flag(), STROKE * 0.8)]
+    body = "".join('<path d="%s" fill="none" stroke="#fff" stroke-width="%.0f" stroke-linecap="round" stroke-linejoin="round"/>'
+                   % (path(p), w) for p, w in lines)
+    head = '<polygon points="%s" fill="#fff"/>' % " ".join("%.1f,%.1f" % p for p in ellipse(*HEAD))
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="512" height="512">'
+            '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">'
+            '<stop offset="0" stop-color="rgb%s"/><stop offset="1" stop-color="rgb%s"/></linearGradient></defs>'
+            '<rect width="1024" height="1024" rx="%d" fill="url(#g)"/>%s%s</svg>' % (TOP, BOTTOM, RADIUS, body, head))
 
 
 if __name__ == "__main__":
     here = os.path.dirname(os.path.abspath(__file__))
     render(512).save(os.path.join(here, "scribble-logo.png"))
-    render(256).save(os.path.join(here, "scribble.ico"),
-                     sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (256, 256)])
+    # small sizes get a bolder line so it still reads at 16 px
+    ico = [render(s, 1.0 if s >= 48 else 1.35) for s in (256, 48, 32, 24, 16)]
+    ico[0].save(os.path.join(here, "scribble.ico"), sizes=[(s, s) for s in (16, 24, 32, 48, 256)], append_images=ico[1:])
     # recording variants (red badge) are drawn at runtime by the app
-    for name, size, depth in (("icon_idle", 64, 2), ("tray_idle", 32, 1)):
-        im = render(size, depth)
-        open(os.path.join(here, name + ".rgba"), "wb").write(im.convert("RGBA").tobytes())
-    paths = "".join(
-        '<polygon points="%s" fill="rgb%s"/>' % (" ".join("%.1f,%.1f" % p for p in pts), col)
-        for pts, col in mark(3))
-    open(os.path.join(here, "scribble-logo.svg"), "w").write(
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="512" height="512">%s</svg>' % paths)
+    for name, size, bold in (("icon_idle", 64, 1.0), ("tray_idle", 32, 1.35)):
+        open(os.path.join(here, name + ".rgba"), "wb").write(render(size, bold).convert("RGBA").tobytes())
+    open(os.path.join(here, "scribble-logo.svg"), "w").write(svg())
+    # preview strip for review: 512, 64, 32, 16 on light and dark
+    strip = Image.new("RGBA", (512 + 64 + 32 + 16 + 80, 1024), (0, 0, 0, 0))
+    for row, bg in enumerate(((243, 243, 243, 255), (32, 32, 32, 255))):
+        y0 = row * 512
+        strip.paste(Image.new("RGBA", (strip.width, 512), bg), (0, y0))
+        x = 0
+        for s in (512, 64, 32, 16):
+            im = render(s, 1.0 if s >= 48 else 1.35)
+            strip.alpha_composite(im, (x, y0 + (512 - s) // 2))
+            x += s + 20
+    strip.save(os.path.join(here, "..", "target", "logo-preview.png"))
     print("ok")
