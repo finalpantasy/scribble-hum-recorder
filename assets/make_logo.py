@@ -1,127 +1,102 @@
-﻿"""Generates the Scribble logo: a fractal tree of music notes. One big note (the hum) branches
-at the top of its stem into two smaller notes, and each of those branches again, so one hummed
-idea grows into a whole tune. Run: python make_logo.py. Writes scribble-logo.png/.svg,
-scribble.ico and the raw RGBA window/tray icons."""
+﻿"""Generates the Scribble logo: a faceted (low-poly, crystal-cut) music note. The head is a cut
+gem, the stem a beveled bar, and the flag a folded zigzag ribbon: the hummed sound wave turning
+into the note. Facets are lit from the top left in warm orange to raspberry.
+Run: python make_logo.py. Writes scribble-logo.png/.svg, scribble.ico and the raw RGBA
+window/tray icons."""
 import math, os
 from PIL import Image, ImageDraw
 
 S = 1024
-TOP, BOTTOM = (255, 138, 61), (226, 46, 102)  # warm orange to raspberry
-INK = (255, 255, 255)
-RADIUS = 230
+DARK, LIGHT = (122, 18, 64), (255, 196, 120)   # deepest raspberry to bright peach
+LIGHT_DIR = (-0.62, -0.78)                      # light from the top left
 
-# one note in its own units: head is an ellipse 2 wide, stem rises from its right side
-HEAD_A, HEAD_B, TILT = 1.0, 0.72, -0.42
-STEM_X, STEM_Y0, STEM_LEN, STEM_W = 0.86, -0.25, 3.7, 0.5
-SPREAD, SHRINK = math.radians(32), 0.62   # branch angle each side, size of each child
-ROOT_LEAN = math.radians(6)
+def shade(f):
+    f = max(0.0, min(1.0, f))
+    return tuple(int(DARK[i] + (LIGHT[i] - DARK[i]) * f) for i in range(3))
 
-def rot(p, a):
-    c, s = math.cos(a), math.sin(a)
-    return (p[0] * c - p[1] * s, p[0] * s + p[1] * c)
+def facets():
+    """List of (triangle, brightness 0..1)."""
+    out = []
+    # --- head: a gem on a tilted ellipse, fanned from a peak set toward the light
+    cx, cy, rx, ry, tilt = 400.0, 735.0, 165.0, 118.0, -0.42
+    c, s_ = math.cos(tilt), math.sin(tilt)
+    E = lambda u, f: (cx + rx * f * math.cos(u) * c - ry * f * math.sin(u) * s_, cy + rx * f * math.cos(u) * s_ + ry * f * math.sin(u) * c)
+    outer = [E(2 * math.pi * (k + 0.5) / 10, 1.0) for k in range(10)]
+    inner = [E(2 * math.pi * (2 * k + 1.5) / 10, 0.55) for k in range(5)]
+    peak = (cx - 45, cy - 32)
+    def f_of(tri):
+        mx = sum(p[0] for p in tri) / 3 - cx; my = sum(p[1] for p in tri) / 3 - cy
+        n = math.hypot(mx, my) or 1
+        return 0.5 + 0.48 * (mx / n * LIGHT_DIR[0] + my / n * LIGHT_DIR[1])
+    for k in range(5):
+        i0, i1 = inner[k], inner[(k + 1) % 5]
+        o0, o1, o2 = outer[2 * k + 1], outer[(2 * k + 2) % 10], outer[(2 * k + 3) % 10]
+        # crown: inner ring to the peak, a touch brighter
+        tri = [peak, i0, i1]; out.append((tri, f_of(tri) + 0.08))
+        # pavilion: outer ring facets, alternately folded toward and away from the light
+        for tri, bump in (([i0, o0, o1], 0.0), ([i0, o1, i1], -0.08), ([i1, o1, o2], 0.04)):
+            out.append((tri, f_of(tri) + bump))
+    # --- stem: a beveled bar, lit face on the left, shadow face on the right, cut in steps
+    x0, x1, xm = 512.0, 592.0, 552.0
+    top, bottom = 170.0, 712.0
+    cuts = [bottom, 560.0, 410.0, 270.0, top]
+    for i in range(len(cuts) - 1):
+        ya, yb = cuts[i], cuts[i + 1]
+        step = 0.04 * i
+        out.append(([(x0, ya), (xm, ya), (xm, yb)], 0.78 + step))
+        out.append(([(x0, ya), (xm, yb), (x0, yb)], 0.70 + step))
+        out.append(([(xm, ya), (x1, ya), (x1, yb)], 0.30 + step))
+        out.append(([(xm, ya), (x1, yb), (xm, yb)], 0.38 + step))
+    # --- flag: a folded zigzag ribbon (the sound wave), each fold a light and a dark face
+    spine = [(560, 175), (710, 260), (650, 360), (800, 450), (735, 555), (815, 625)]
+    width = 96.0
+    edges = []
+    for i, (x, y) in enumerate(spine):
+        a = spine[max(i - 1, 0)]; b = spine[min(i + 1, len(spine) - 1)]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        n = math.hypot(dx, dy) or 1
+        w = width * (1 - 0.45 * i / (len(spine) - 1))   # ribbon tapers toward its end
+        edges.append(((x - dy / n * w / 2, y + dx / n * w / 2), (x + dy / n * w / 2, y - dx / n * w / 2)))
+    for i in range(len(spine) - 1):
+        (l0, r0), (l1, r1) = edges[i], edges[i + 1]
+        up = i % 2 == 0
+        out.append(([l0, r0, r1], 0.92 - 0.06 * i if up else 0.22 + 0.04 * i))
+        out.append(([l0, r1, l1], 0.80 - 0.06 * i if up else 0.34 + 0.04 * i))
+    # fit the whole mark inside the canvas with a small margin
+    xs = [p[0] for t, _ in out for p in t]; ys = [p[1] for t, _ in out for p in t]
+    m = 60.0
+    k = min((S - 2 * m) / (max(xs) - min(xs)), (S - 2 * m) / (max(ys) - min(ys)))
+    ox = (S - (max(xs) - min(xs)) * k) / 2 - min(xs) * k
+    oy = (S - (max(ys) - min(ys)) * k) / 2 - min(ys) * k
+    return [([(ox + x * k, oy + y * k) for x, y in t], f) for t, f in out]
 
-def head_poly(cx, cy, sc, ang):
-    P = lambda p: (cx + rot(p, ang)[0] * sc, cy + rot(p, ang)[1] * sc)
-    return [P((HEAD_A * math.cos(u) * math.cos(TILT) - HEAD_B * math.sin(u) * math.sin(TILT),
-               HEAD_A * math.cos(u) * math.sin(TILT) + HEAD_B * math.sin(u) * math.cos(TILT)))
-            for u in (2 * math.pi * k / 64 for k in range(64))]
-
-def shapes(depth):
-    """Heads (polygons) and lines (points, width) for the whole tree, in unfitted units.
-    Every branch point carries one note head; from it two thinner stems grow, each ending
-    in a smaller head, down to the outermost notes, which get flags."""
-    heads, lines = [], []
-    def node(cx, cy, sc, ang, d):
-        heads.append(head_poly(cx, cy, sc, ang))
-        base = rot((STEM_X, STEM_Y0), ang)
-        bx, by = cx + base[0] * sc, cy + base[1] * sc
-        if d == 0:
-            tip = rot((0, -STEM_LEN), ang)
-            tx, ty = bx + tip[0] * sc, by + tip[1] * sc
-            lines.append(([(bx, by), (tx, ty)], STEM_W * sc))
-            flag = [rot((1.0 * math.sin(t * math.pi * 0.85), 2.4 * t - 0.3 * math.sin(t * math.pi)), ang) for t in (i / 24 for i in range(25))]
-            lines.append(([(tx + f[0] * sc, ty + f[1] * sc) for f in flag], STEM_W * sc))
-            return
-        for side in (-1, 1):
-            a = ang + side * SPREAD
-            tip = rot((0, -STEM_LEN), a)
-            tx, ty = bx + tip[0] * sc, by + tip[1] * sc
-            lines.append(([(bx, by), (tx, ty)], STEM_W * sc))
-            c = sc * SHRINK
-            back = rot((STEM_X, STEM_Y0), a)  # put the child's stem foot on this tip
-            node(tx - back[0] * c, ty - back[1] * c, c, a, d - 1)
-    node(0.0, 0.0, 1.0, ROOT_LEAN, depth)
-    # fit inside the tile with a margin
-    xs = [x for h in heads for x, _ in h] + [x for l, w in lines for x, _ in l]
-    ys = [y for h in heads for _, y in h] + [y for l, w in lines for _, y in l]
-    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-    m = 150.0
-    k = min((S - 2 * m) / (x1 - x0), (S - 2 * m) / (y1 - y0))
-    ox, oy = (S - (x1 - x0) * k) / 2 - x0 * k, (S - (y1 - y0) * k) / 2 - y0 * k
-    F = lambda pts: [(ox + x * k, oy + y * k) for x, y in pts]
-    return [F(h) for h in heads], [(F(l), w * k) for l, w in lines]
-
-def stroke(d, pts, w, col):
-    """Thick pen line with round ends and joins (stamped discs, no seams)."""
-    r = w / 2
-    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
-        n = max(1, int(math.hypot(x1 - x0, y1 - y0) / max(r * 0.25, 0.5)))
-        for i in range(n + 1):
-            x, y = x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n
-            d.ellipse((x - r, y - r, x + r, y + r), fill=col)
-
-def tile(big):
-    """Rounded square with a top-to-bottom gradient."""
-    grad = Image.new("RGBA", (1, big))
-    for y in range(big):
-        f = y / (big - 1)
-        grad.putpixel((0, y), tuple(int(TOP[i] + (BOTTOM[i] - TOP[i]) * f) for i in range(3)) + (255,))
-    grad = grad.resize((big, big))
-    mask = Image.new("L", (big, big), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, big - 1, big - 1), radius=RADIUS * big / S, fill=255)
-    out = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    out.paste(grad, (0, 0), mask)
-    return out
-
-def depth_for(size):
-    return 3 if size >= 64 else 2 if size >= 32 else 1
-
-def render(size, bold=1.0):
-    k = (4 if size >= 256 else 16) * size / S
-    big = int(S * k)
-    img = tile(big)
+def render(size):
+    k = 4 if size >= 256 else 16
+    big = size * k
+    img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    s = lambda pts: [(x * k, y * k) for x, y in pts]
-    heads, lines = shapes(depth_for(size))
-    for pts, w in lines:
-        stroke(d, s(pts), w * bold * k, INK)
-    for h in heads:
-        d.polygon(s(h), fill=INK)
+    sc = big / S
+    for tri, f in facets():
+        pts = [(x * sc, y * sc) for x, y in tri]
+        d.polygon(pts, fill=shade(f) + (255,))
+        # a hairline in the same color closes the seams between facets
+        d.line(pts + [pts[0]], fill=shade(f) + (255,), width=max(1, k // 2))
     return img.resize((size, size), Image.LANCZOS)
 
 def svg():
-    path = lambda pts: "M" + " L".join("%.1f %.1f" % p for p in pts)
-    body = ""
-    heads, lines = shapes(3)
-    for line, w in lines:
-        body += '<path d="%s" fill="none" stroke="#fff" stroke-width="%.1f" stroke-linecap="round" stroke-linejoin="round"/>' % (path(line), w)
-    for h in heads:
-        body += '<polygon points="%s" fill="#fff"/>' % " ".join("%.1f,%.1f" % p for p in h)
-    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="512" height="512">'
-            '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">'
-            '<stop offset="0" stop-color="rgb%s"/><stop offset="1" stop-color="rgb%s"/></linearGradient></defs>'
-            '<rect width="1024" height="1024" rx="%d" fill="url(#g)"/>%s</svg>' % (TOP, BOTTOM, RADIUS, body))
+    body = "".join('<polygon points="%s" fill="rgb%s" stroke="rgb%s" stroke-width="1" stroke-linejoin="round"/>'
+                   % (" ".join("%.1f,%.1f" % p for p in tri), shade(f), shade(f)) for tri, f in facets())
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="512" height="512">%s</svg>' % body
 
 
 if __name__ == "__main__":
     here = os.path.dirname(os.path.abspath(__file__))
     render(512).save(os.path.join(here, "scribble-logo.png"))
-    # small sizes get a bolder line so it still reads at 16 px
-    ico = [render(s, 1.0 if s >= 48 else 1.5) for s in (256, 48, 32, 24, 16)]
+    ico = [render(s) for s in (256, 48, 32, 24, 16)]
     ico[0].save(os.path.join(here, "scribble.ico"), sizes=[(s, s) for s in (16, 24, 32, 48, 256)], append_images=ico[1:])
     # recording variants (red badge) are drawn at runtime by the app
-    for name, size, bold in (("icon_idle", 64, 1.0), ("tray_idle", 32, 1.5)):
-        open(os.path.join(here, name + ".rgba"), "wb").write(render(size, bold).convert("RGBA").tobytes())
+    for name, size in (("icon_idle", 64), ("tray_idle", 32)):
+        open(os.path.join(here, name + ".rgba"), "wb").write(render(size).convert("RGBA").tobytes())
     open(os.path.join(here, "scribble-logo.svg"), "w").write(svg())
     # preview strip for review: 512, 64, 32, 16 on light and dark
     strip = Image.new("RGBA", (512 + 64 + 32 + 16 + 80, 1024), (0, 0, 0, 0))
@@ -130,8 +105,7 @@ if __name__ == "__main__":
         strip.paste(Image.new("RGBA", (strip.width, 512), bg), (0, y0))
         x = 0
         for s in (512, 64, 32, 16):
-            im = render(s, 1.0 if s >= 48 else 1.5)
-            strip.alpha_composite(im, (x, y0 + (512 - s) // 2))
+            strip.alpha_composite(render(s), (x, y0 + (512 - s) // 2))
             x += s + 20
     strip.save(os.path.join(here, "..", "target", "logo-preview.png"))
     print("ok")
