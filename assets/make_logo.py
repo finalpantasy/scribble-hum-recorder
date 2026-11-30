@@ -7,12 +7,17 @@ import math, os
 from PIL import Image, ImageDraw
 
 S = 1024
-DARK, LIGHT = (122, 18, 64), (255, 196, 120)   # deepest raspberry to bright peach
+# shadow raspberry, coral, highlight peach
+STOPS = ((0.0, (92, 14, 64)), (0.5, (232, 72, 80)), (1.0, (255, 212, 138)))
 LIGHT_DIR = (-0.62, -0.78)                      # light from the top left
 
 def shade(f):
     f = max(0.0, min(1.0, f))
-    return tuple(int(DARK[i] + (LIGHT[i] - DARK[i]) * f) for i in range(3))
+    for (f0, c0), (f1, c1) in zip(STOPS, STOPS[1:]):
+        if f <= f1:
+            t = (f - f0) / (f1 - f0)
+            return tuple(int(c0[i] + (c1[i] - c0[i]) * t) for i in range(3))
+    return STOPS[-1][1]
 
 def facets():
     """List of (triangle, brightness 0..1)."""
@@ -36,32 +41,46 @@ def facets():
         # pavilion: outer ring facets, alternately folded toward and away from the light
         for tri, bump in (([i0, o0, o1], 0.0), ([i0, o1, i1], -0.08), ([i1, o1, o2], 0.04)):
             out.append((tri, f_of(tri) + bump))
-    # --- stem: a beveled bar, lit face on the left, shadow face on the right, cut in steps
-    x0, x1, xm = 512.0, 592.0, 552.0
-    top, bottom = 170.0, 712.0
-    cuts = [bottom, 560.0, 410.0, 270.0, top]
-    for i in range(len(cuts) - 1):
-        ya, yb = cuts[i], cuts[i + 1]
-        step = 0.04 * i
-        out.append(([(x0, ya), (xm, ya), (xm, yb)], 0.78 + step))
-        out.append(([(x0, ya), (xm, yb), (x0, yb)], 0.70 + step))
-        out.append(([(xm, ya), (x1, ya), (x1, yb)], 0.30 + step))
-        out.append(([(xm, ya), (x1, yb), (xm, yb)], 0.38 + step))
-    # --- flag: a folded zigzag ribbon (the sound wave), each fold a light and a dark face
-    spine = [(560, 175), (710, 260), (650, 360), (800, 450), (735, 555), (815, 625)]
-    width = 96.0
+    n_head = len(out)
+    # --- stem: a three-sided prism (lit left bevel, front, shadow right bevel) cut on
+    # alternating diagonals, rising out of the head's right shoulder
+    xl, xa, xb, xr = 478.0, 494.0, 540.0, 558.0
+    ys = [700.0, 590.0, 480.0, 375.0, 280.0]
+    tilt_cut = 16.0  # each cut slants; the slant flips every segment
+    for i in range(len(ys) - 1):
+        sa = tilt_cut if i % 2 else -tilt_cut
+        sb = -sa
+        y0a, y0b = ys[i] + sa, ys[i] - sa        # bottom cut, left end / right end
+        y1a, y1b = ys[i + 1] + sb, ys[i + 1] - sb  # top cut
+        lerp = lambda ya, yb, x: ya + (yb - ya) * (x - xl) / (xr - xl)
+        cols = [(xl, xa, 0.86), (xa, xb, 0.62), (xb, xr, 0.26)]
+        for j, (u, v, f) in enumerate(cols):
+            f += 0.05 * (i % 2) - 0.02 * i
+            p0, p1 = (u, lerp(y0a, y0b, u)), (v, lerp(y0a, y0b, v))
+            q0, q1 = (u, lerp(y1a, y1b, u)), (v, lerp(y1a, y1b, v))
+            out.append(([p0, p1, q1], f))
+            out.append(([p0, q1, q0], f - 0.06))
+    # --- flag: a folded zigzag ribbon (the sound wave). Each fold has a center crease, so a
+    # fold shows a lit half and a shaded half; folds alternate facing toward and away from the light
+    spine = [(499, 222), (680, 300), (618, 398), (772, 482), (704, 582), (788, 652)]
+    width = 104.0
     edges = []
     for i, (x, y) in enumerate(spine):
-        a = spine[max(i - 1, 0)]; b = spine[min(i + 1, len(spine) - 1)]
-        dx, dy = b[0] - a[0], b[1] - a[1]
+        a_ = spine[max(i - 1, 0)]; b_ = spine[min(i + 1, len(spine) - 1)]
+        dx, dy = b_[0] - a_[0], b_[1] - a_[1]
         n = math.hypot(dx, dy) or 1
-        w = width * (1 - 0.45 * i / (len(spine) - 1))   # ribbon tapers toward its end
-        edges.append(((x - dy / n * w / 2, y + dx / n * w / 2), (x + dy / n * w / 2, y - dx / n * w / 2)))
+        w = width * (1 - 0.5 * i / (len(spine) - 1))
+        if i == 0: w = width * 1.05
+        edges.append(((x - dy / n * w / 2, y + dx / n * w / 2), (x, y), (x + dy / n * w / 2, y - dx / n * w / 2)))
     for i in range(len(spine) - 1):
-        (l0, r0), (l1, r1) = edges[i], edges[i + 1]
-        up = i % 2 == 0
-        out.append(([l0, r0, r1], 0.92 - 0.06 * i if up else 0.22 + 0.04 * i))
-        out.append(([l0, r1, l1], 0.80 - 0.06 * i if up else 0.34 + 0.04 * i))
+        (l0, m0, r0), (l1, m1, r1) = edges[i], edges[i + 1]
+        toward = i % 2 == 0
+        base = 0.90 - 0.05 * i if toward else 0.30 + 0.03 * i
+        out.append(([l0, m0, m1], base))
+        out.append(([l0, m1, l1], base - 0.07))
+        out.append(([m0, r0, r1], base - 0.20))
+        out.append(([m0, r1, m1], base - 0.26))
+    out = out[n_head:] + out[:n_head]  # head last: the stem rises from behind it
     # fit the whole mark inside the canvas with a small margin
     xs = [p[0] for t, _ in out for p in t]; ys = [p[1] for t, _ in out for p in t]
     m = 60.0
