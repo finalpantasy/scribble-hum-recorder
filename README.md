@@ -7,7 +7,8 @@ file on your clipboard, so `Ctrl+V` pastes it into Explorer, a chat box, or a DA
 Small native Rust app (about 1.2 MB), no installer, no network port, no telemetry. The window is a
 compact frosted-glass panel (Windows acrylic) that follows your light or dark theme, with a
 drag-and-drop list of your recent takes on the right. The logo is a hummed sound wave, drawn as
-one pen line, that ends in a music note: you hum, Scribble writes it down.
+one pen line, that ends in a music note: you hum, Scribble writes it down. The note head holds a
+smaller copy of the whole logo, which holds another (a fractal).
 
 <p align="center">
   <img src="docs/window-recording.png" alt="Scribble recording, with live level meter">

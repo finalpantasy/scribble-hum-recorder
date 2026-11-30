@@ -1,5 +1,6 @@
 ﻿"""Generates the Scribble logo: a hummed sound wave, drawn as one pen line, that ends in a
-music note. It says what the app does: you hum, it writes the notes down.
+music note. It says what the app does: you hum, it writes the notes down. The note head holds
+a smaller copy of the whole mark, which holds another (a fractal): every note is a hum again.
 Run: python make_logo.py. Writes scribble-logo.png/.svg, scribble.ico and the raw RGBA
 window/tray icons."""
 import math, os
@@ -14,24 +15,24 @@ STROKE = 74
 def wave():
     """Pen path: a wave that starts small, grows louder, then dips into the note head."""
     pts = []
-    x0, x1, y = 175.0, 555.0, 560.0
+    x0, x1, y = 170.0, 545.0, 565.0
     n = 400
     for i in range(n + 1):
         t = i / n
-        amp = 30 + 120 * t
+        amp = 35 + 110 * t
         x = x0 + (x1 - x0) * t
-        pts.append((x, y - amp * math.sin(t * 2.25 * 2 * math.pi)))
+        pts.append((x, y - amp * math.sin(t * 2.75 * 2 * math.pi)))
     # ease from the last crest down into the left side of the note head
     ex, ey = pts[-1]
-    hx, hy = 625.0, 715.0
+    hx, hy = 590.0, 715.0
     for i in range(1, 41):
         t = i / 40
         pts.append((ex + (hx - ex) * t, ey + (hy - ey) * (t * t * (3 - 2 * t))))
     return pts
 
-HEAD = (690.0, 725.0, 108.0, 76.0, -0.42)  # center x, y, half width, half height, tilt
-STEM_X = 690.0 + 108.0 * math.cos(-0.42) - 14
-STEM = [(STEM_X, 690.0), (STEM_X, 270.0)]
+HEAD = (690.0, 720.0, 138.0, 100.0, -0.42)  # center x, y, half width, half height, tilt
+STEM_X = 690.0 + 138.0 * math.cos(-0.42) - 16
+STEM = [(STEM_X, 680.0), (STEM_X, 250.0)]
 
 def flag():
     pts = []
@@ -39,7 +40,7 @@ def flag():
         t = i / 40
         # S-shaped flag: out to the right, then curling back down
         x = STEM_X + 95 * math.sin(t * math.pi * 0.85)
-        y = 270.0 + 250 * t - 30 * math.sin(t * math.pi)
+        y = 250.0 + 250 * t - 30 * math.sin(t * math.pi)
         pts.append((x, y))
     return pts
 
@@ -72,24 +73,50 @@ def tile(big):
     out.paste(grad, (0, 0), mask)
     return out
 
-def render(size, bold=1.0):
+INNER = (238, 88, 84)          # ink of the copies inside the note heads (the tile's middle tone)
+CENTER, SPAN = (520.0, 525.0), 760.0  # middle and width of the mark
+CHILD = 2 * 138.0 * 0.62 / SPAN      # a copy fills 62% of the note head's width
+
+def child(T):
+    """Map for the copy inside the note head of the mark drawn with map T."""
+    hx, hy, _, _, tilt = HEAD
+    c, s = math.cos(tilt), math.sin(tilt)
+    def M(p):
+        x, y = (p[0] - CENTER[0]) * CHILD, (p[1] - CENTER[1]) * CHILD
+        return T((hx + x * c - y * s, hy + x * s + y * c))
+    return M
+
+def mark(d, T, scale, w, ink, alt, depth):
+    """Draws the mark through map T (logo coords to pixels); recurses into the note head."""
+    for pts, ww in ((wave(), w), (STEM, w * 0.8), (flag(), w * 0.8)):
+        stroke(d, [T(p) for p in pts], ww * scale, ink, 1.0)
+    d.polygon([T(p) for p in ellipse(*HEAD)], fill=ink)
+    if depth > 0:
+        mark(d, child(T), scale * CHILD, STROKE, alt, ink, depth - 1)
+
+def render(size, bold=1.0, depth=None):
     k = (4 if size >= 256 else 16) * size / S
+    if depth is None: depth = 3 if size >= 256 else (1 if size >= 48 else 0)
     big = int(S * k)
     img = tile(big)
     d = ImageDraw.Draw(img)
-    w = STROKE * bold
-    stroke(d, wave(), w, INK, k)
-    stroke(d, STEM, w * 0.8, INK, k)
-    stroke(d, flag(), w * 0.8, INK, k)
-    d.polygon([(x * k, y * k) for x, y in ellipse(*HEAD)], fill=INK)
+    mark(d, lambda p: (p[0] * k, p[1] * k), k, STROKE * bold, INK, INNER, depth)
     return img.resize((size, size), Image.LANCZOS)
 
 def svg():
     def path(pts): return "M" + " L".join("%.1f %.1f" % p for p in pts)
-    lines = [(wave(), STROKE), (STEM, STROKE * 0.8), (flag(), STROKE * 0.8)]
-    body = "".join('<path d="%s" fill="none" stroke="#fff" stroke-width="%.0f" stroke-linecap="round" stroke-linejoin="round"/>'
-                   % (path(p), w) for p, w in lines)
-    head = '<polygon points="%s" fill="#fff"/>' % " ".join("%.1f,%.1f" % p for p in ellipse(*HEAD))
+    def one(col):
+        lines = [(wave(), STROKE), (STEM, STROKE * 0.8), (flag(), STROKE * 0.8)]
+        out = "".join('<path d="%s" fill="none" stroke="%s" stroke-width="%.0f" stroke-linecap="round" stroke-linejoin="round"/>'
+                      % (path(p), col, w) for p, w in lines)
+        return out + '<polygon points="%s" fill="%s"/>' % (" ".join("%.1f,%.1f" % p for p in ellipse(*HEAD)), col)
+    hx, hy, _, _, tilt = HEAD
+    tr = 'translate(%.1f %.1f) rotate(%.2f) scale(%.4f) translate(%.1f %.1f)' % (hx, hy, math.degrees(tilt), CHILD, -CENTER[0], -CENTER[1])
+    body, head = "", ""
+    for i, col in enumerate(("#fff", "rgb%s" % (INNER,), "#fff", "rgb%s" % (INNER,))):
+        if i: body += '<g transform="%s">' % tr  # each copy sits inside the one before
+        body += one(col)
+    body += "</g>" * 3
     return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="512" height="512">'
             '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">'
             '<stop offset="0" stop-color="rgb%s"/><stop offset="1" stop-color="rgb%s"/></linearGradient></defs>'
