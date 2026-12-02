@@ -11,6 +11,8 @@ drag-and-drop list of your recent takes on the right. The logo is a faceted, low
 a gem-cut head, a beveled stem, and a flag folded like a zigzag sound wave (the hum turning into
 the note).
 
+<p align="center"><a href="https://github.com/finalpantasy/scribble-hum-recorder/releases/latest"><b>Download Scribble for Windows</b></a> · <a href="#use-it">How to record</a> · <a href="#control-it-with-ai-mcp">MCP setup</a></p>
+
 <p align="center">
   <img src="docs/window-recording.png" alt="Scribble recording, with live level meter">
   <img src="docs/window-done.png" alt="Scribble after a take, with the list of recent scribbles">
@@ -19,7 +21,7 @@ the note).
 
 ## Use it
 
-1. Download the zip from [Releases](../../releases), unzip it anywhere and run `scribble.exe`.
+1. Download the zip from [Scribble releases](https://github.com/finalpantasy/scribble-hum-recorder/releases), unzip it anywhere and run `scribble.exe`.
    A window with a record button opens, plus a tray icon. Both can start recording.
 2. Tap **Ctrl+Alt+S** anywhere to start (high beep), tap it again to stop. Or hold the keys
    while you hum and let go to stop.
